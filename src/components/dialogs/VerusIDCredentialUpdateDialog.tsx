@@ -4,6 +4,7 @@ import {Trans, useLingui} from '@lingui/react/macro'
 import {
   Credential,
   DATA_TYPE_OBJECT_CREDENTIAL,
+  type GenericRequest,
   IDENTITY_CREDENTIAL,
   IDENTITY_CREDENTIAL_PLAINLOGIN,
 } from 'verus-typescript-primitives'
@@ -79,7 +80,8 @@ function Inner({initialPassword}: {initialPassword?: string}) {
   const [password, setPassword] = useState(initialPassword || '')
   const [error, setError] = useState('')
   const [deeplinkUri, setDeeplinkUri] = useState('')
-  const [requestId, setRequestId] = useState('')
+  const [request, setRequest] = useState<GenericRequest | null>(null)
+  const [requestIvk, setRequestIvk] = useState<Buffer | null>(null)
 
   const {data: signingServiceInfo} = useSigningAddressQuery()
 
@@ -88,8 +90,9 @@ function Inner({initialPassword}: {initialPassword?: string}) {
     error: requestError,
     isError: isRequestError,
   } = useVerusIdRequestQuery({
-    requestId,
-    enabled: stage === Stages.AwaitingResponse && !!requestId,
+    request,
+    requestIvk,
+    enabled: stage === Stages.AwaitingResponse && !!request,
   })
 
   const uiStrings = {
@@ -206,15 +209,13 @@ function Inner({initialPassword}: {initialPassword?: string}) {
       })
 
       if (IS_WEB) {
-        const signedRequest = await createAndSignGenericRequest(
-          verusIdInterface,
-          ordinals,
-        )
+        const {request: signedRequest, requestIvk: newRequestIvk} =
+          await createAndSignGenericRequest(verusIdInterface, ordinals)
 
-        const requestIdString = signedRequest.requestID!.toAddress()
         setDeeplinkUri(signedRequest.toWalletDeeplinkUri())
 
-        setRequestId(requestIdString)
+        setRequestIvk(newRequestIvk)
+        setRequest(signedRequest)
         setStage(Stages.AwaitingResponse)
       } else if (IS_NATIVE) {
         // Mobile implementation will be different

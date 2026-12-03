@@ -1,7 +1,42 @@
 import {
+  DataDescriptorOrdinalVDXFObject,
   DataResponseOrdinalVDXFObject,
-  type GenericResponse,
+  GenericResponse,
 } from 'verus-typescript-primitives'
+
+import {decryptDescriptor} from '#/lib/verus/zsupport/crypto'
+
+/**
+ * Decrypts a generic response using the `ivk`.
+ */
+export async function decryptGenericResponse(
+  response: GenericResponse,
+  ivk: Buffer,
+): Promise<GenericResponse> {
+  if (!response.detailsAreEncrypted()) {
+    throw new Error('VerusID response is not encrypted')
+  }
+
+  const encrypted = response.details[0]
+
+  if (!(encrypted instanceof DataDescriptorOrdinalVDXFObject)) {
+    throw new Error('Missing encrypted details in VerusID response')
+  }
+
+  const decryptedDescriptor = await decryptDescriptor({
+    descriptor: encrypted.data,
+    ivk,
+  })
+
+  const decrypted = new GenericResponse()
+  decrypted.fromBuffer(response.toBuffer())
+  decrypted.flags = decrypted.flags.xor(
+    GenericResponse.FLAG_DETAILS_ARE_ENCRYPTED,
+  )
+  decrypted.setDetailsFromBuffer(decryptedDescriptor.objectdata)
+
+  return decrypted
+}
 
 // Creates a map of data response ordinals to their request IDs for quick lookup.
 export function buildDataResponseMap(

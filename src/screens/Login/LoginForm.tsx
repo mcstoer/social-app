@@ -129,12 +129,14 @@ export const LoginForm = ({
 
   const [loginUri, setLoginUri] = useState('')
   const [loginRequest, setLoginRequest] = useState<GenericRequest | null>(null)
-  const ivkRef = useRef<Buffer | null>(null)
+  const [loginIvk, setLoginIvk] = useState<Buffer | null>(null)
+  const [loginRequestIvk, setLoginRequestIvk] = useState<Buffer | null>(null)
 
   const {data: verusIdLoginResult, error: verusIdLoginError} =
     useVerusIdRequestQuery({
-      requestId: loginRequest?.requestID?.toAddress() ?? '',
-      enabled: isVerusIdLogin,
+      request: loginRequest,
+      requestIvk: loginRequestIvk,
+      enabled: isVerusIdLogin && !!loginIvk,
     })
 
   /*
@@ -401,13 +403,12 @@ export const LoginForm = ({
       setLoginRequest(null)
       try {
         const {ordinals, ivk} = await generateLoginRequestOrdinals()
-        const signedRequest = await createAndSignGenericRequest(
-          verusIdInterface,
-          ordinals,
-        )
+        const {request: signedRequest, requestIvk} =
+          await createAndSignGenericRequest(verusIdInterface, ordinals)
         if (isCancelled) return
 
-        ivkRef.current = ivk
+        setLoginIvk(ivk)
+        setLoginRequestIvk(requestIvk)
         setLoginRequest(signedRequest)
         setLoginUri(signedRequest.toWalletDeeplinkUri())
         setError('')
@@ -418,7 +419,8 @@ export const LoginForm = ({
         })
         setError(cleanError(err))
         setLoginRequest(null)
-        ivkRef.current = null
+        setLoginIvk(null)
+        setLoginRequestIvk(null)
       }
       isPending = false
       setIsProcessing(false)
@@ -439,10 +441,10 @@ export const LoginForm = ({
 
   // Log in once the VerusID login response arrives.
   useEffect(() => {
-    if (!verusIdLoginResult || !loginRequest || !ivkRef.current) {
+    if (!verusIdLoginResult || !loginRequest || !loginIvk) {
       return
     }
-    const ivk = ivkRef.current
+    const ivk = loginIvk
     let isCancelled = false
 
     const handleLoginResponse = async () => {
@@ -546,7 +548,7 @@ export const LoginForm = ({
     }
     // Only run when the response arrives, not every time onPressNext changes.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [verusIdLoginResult, loginRequest])
+  }, [verusIdLoginResult, loginRequest, loginIvk])
 
   // Switch to the manual form when the VerusID login response can't be fetched.
   useEffect(() => {
@@ -939,7 +941,8 @@ export const LoginForm = ({
                   // Clearing the request also stops a late response from logging in.
                   setIdentifier('')
                   setPassword('')
-                  ivkRef.current = null
+                  setLoginIvk(null)
+                  setLoginRequestIvk(null)
                   setLoginRequest(null)
                 }
                 setIsVerusIdLogin(!isVerusIdLogin)

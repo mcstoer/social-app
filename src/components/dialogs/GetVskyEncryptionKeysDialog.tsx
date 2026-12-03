@@ -70,6 +70,7 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
   const [showAwaitingResponse, setShowAwaitingResponse] = useState(false)
   const [request, setRequest] = useState<GenericRequest | null>(null)
   const [ivk, setIvk] = useState<Buffer | null>(null)
+  const [requestIvk, setRequestIvk] = useState<Buffer | null>(null)
   const [storeKeys, setStoreKeys] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [localError, setLocalError] = useState('')
@@ -80,6 +81,7 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
     isError,
   } = useGetEncryptionKeysQuery({
     request,
+    requestIvk,
     ivk,
     enabled: showAwaitingResponse && !!request && !!ivk,
   })
@@ -152,13 +154,12 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
           identityAddress: currentAccount.id,
         })
 
-      const signedRequest = await createAndSignGenericRequest(
-        verusIdInterface,
-        ordinals,
-      )
+      const {request: signedRequest, requestIvk: newRequestIvk} =
+        await createAndSignGenericRequest(verusIdInterface, ordinals)
 
       setLocalError('')
       setIvk(newIvk)
+      setRequestIvk(newRequestIvk)
       setRequest(signedRequest)
       setShowAwaitingResponse(true)
     } catch (e: unknown) {

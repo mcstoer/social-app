@@ -6,14 +6,12 @@ import {
   type CompactIAddressObject,
   type DataResponseOrdinalVDXFObject,
   type GenericRequest,
-  SaplingPaymentAddress,
+  type SaplingPaymentAddress,
 } from 'verus-typescript-primitives'
 
 import {generateRequestID} from '#/lib/verus/addresses'
-import {
-  decryptDescriptor,
-  zGetEncryptionAddress,
-} from '#/lib/verus/zsupport/crypto'
+import {generateEncryptionChannel} from '#/lib/verus/requests/encryptionChannel'
+import {decryptDescriptor} from '#/lib/verus/zsupport/crypto'
 
 export interface AppEncryptionKeys {
   encryptionKey: SaplingPaymentAddress
@@ -50,16 +48,8 @@ export interface AppEncryptionRequest {
 }
 
 export async function generateAppEncryptionRequestOrdinal(): Promise<AppEncryptionRequest> {
-  const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32)))
-  const channelKeys = await zGetEncryptionAddress({
-    seed: seed,
-  })
-
-  const zaddress = Buffer.from(channelKeys.address)
-  const ivk = Buffer.from(channelKeys.ivk)
-
-  const encryptResponseToAddress = new SaplingPaymentAddress()
-  encryptResponseToAddress.fromBuffer(zaddress)
+  const {address: encryptResponseToAddress, ivk} =
+    await generateEncryptionChannel()
 
   const ordinal = new AppEncryptionRequestOrdinalVDXFObject({
     data: generateAppEncryptionRequestDetails({

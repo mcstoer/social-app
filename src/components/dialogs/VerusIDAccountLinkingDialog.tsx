@@ -112,6 +112,7 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
   const [rfqn, setRfqn] = useState(suggestedRfqn)
   const [detailsToSign, setDetailsToSign] = useState('')
   const [request, setRequest] = useState<GenericRequest | null>(null)
+  const [requestIvk, setRequestIvk] = useState<Buffer | null>(null)
   const [showAwaitingResponse, setShowAwaitingResponse] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [showRawPost, setShowRawPost] = useState(false)
@@ -123,6 +124,7 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
     isError: isLinkingResponseError,
   } = useAccountLinkingResponseQuery({
     request,
+    requestIvk,
     rfqn,
     detailsToSign,
     enabled: showAwaitingResponse && !!request,
@@ -295,13 +297,12 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
         detailsToSign: details,
       })
 
-      const signedRequest = await createAndSignGenericRequest(
-        verusIdInterface,
-        ordinals,
-      )
+      const {request: signedRequest, requestIvk: newRequestIvk} =
+        await createAndSignGenericRequest(verusIdInterface, ordinals)
 
       setFormError('')
       setDetailsToSign(details)
+      setRequestIvk(newRequestIvk)
       setRequest(signedRequest)
       setShowAwaitingResponse(true)
     } catch (e: unknown) {
