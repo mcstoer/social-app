@@ -7,6 +7,10 @@ import {Referrer} from '@bsky.app/expo-bluesky-swiss-army'
 import {useOpenComposer} from '#/lib/hooks/useOpenComposer'
 import {parseLinkingUrl} from '#/lib/parseLinkingUrl'
 import {CHAT_INVITE_CODE_REGEX, parsePostAtUri} from '#/lib/strings/url-helpers'
+import {
+  receiveVerusResponseUrl,
+  VERUS_RESPONSE_SCHEME,
+} from '#/lib/verus/requests/responseInbox'
 import {usePrefetchJoinLinkPreviews} from '#/state/queries/join-links'
 import {useSession} from '#/state/session'
 import {useSetActiveLanding} from '#/state/shell/landing'
@@ -43,6 +47,11 @@ export function useIntentHandler() {
       if (IS_IOS) {
         // Close in-app browser if it's open (iOS only)
         await WebBrowser.dismissBrowser().catch(() => {})
+      }
+
+      if (url.startsWith(VERUS_RESPONSE_SCHEME)) {
+        receiveVerusResponseUrl(url)
+        return
       }
 
       const referrerInfo = await Referrer.getReferrerInfo()

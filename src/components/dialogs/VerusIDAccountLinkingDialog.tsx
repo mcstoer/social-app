@@ -1,5 +1,5 @@
 import {useState} from 'react'
-import {View} from 'react-native'
+import {Linking, View} from 'react-native'
 import {RichText} from '@bsky/sdk/richtext'
 import {Trans, useLingui} from '@lingui/react/macro'
 import {useMutation, useQueryClient} from '@tanstack/react-query'
@@ -260,11 +260,6 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
   }
 
   const onContinue = async () => {
-    if (IS_NATIVE) {
-      setFormError(l`Mobile support coming soon`)
-      return
-    }
-
     const handle = currentAccount?.handle
 
     if (!handle || !handle.trim()) {
@@ -325,13 +320,14 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
 
   const onOpenDeeplink = () => {
     if (!deeplinkUri) return
-
     if (IS_WEB) {
       window.location.href = deeplinkUri
-    }
-
-    if (IS_NATIVE) {
-      // TODO: Stub for native.
+    } else {
+      Linking.openURL(deeplinkUri).catch(() => {
+        setFormError(
+          l`Unable to open Verus Mobile. Please make sure it is installed.`,
+        )
+      })
     }
   }
 

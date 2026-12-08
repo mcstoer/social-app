@@ -7,7 +7,8 @@ import {
 
 import {generateRequestID} from '#/lib/verus/addresses'
 
-const DEFAULT_EXPIRY_SECONDS = 3600
+/** Default for how long we wait till a requires expires. */
+export const DEFAULT_EXPIRY_SECONDS = 3600
 
 export interface AuthenticationRequestOptions {
   expirySeconds?: number

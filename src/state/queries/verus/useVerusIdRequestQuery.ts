@@ -1,12 +1,15 @@
 import {useQuery} from '@tanstack/react-query'
-import {type GenericRequest, GenericResponse} from 'verus-typescript-primitives'
+import {
+  type GenericRequest,
+  type GenericResponse,
+} from 'verus-typescript-primitives'
 import {type VerusIdInterface} from 'verusid-ts-client'
 
-import {LOCAL_DEV_VSKY_SERVER} from '#/lib/constants'
+import {isRequestExpired} from '#/lib/verus/requests/expiry'
 import {decryptGenericResponse} from '#/lib/verus/requests/genericResponse'
+import {getRequiredSigner} from '#/lib/verus/requests/requiredSigner'
+import {getRawResponse, removeRawResponse} from '#/lib/verus/requests/transport'
 import {useVerusService} from '#/state/preferences'
-
-const RESPONSES_GET_ENDPOINT = `${LOCAL_DEV_VSKY_SERVER}/api/v2/responses/get`
 
 export async function getVerusIdRequestResponse({
   request,
@@ -18,34 +21,45 @@ export async function getVerusIdRequestResponse({
   verusIdInterface: VerusIdInterface
 }): Promise<GenericResponse | null> {
   const requestId = getRequestId(request)
-  const response = await fetch(
-    `${RESPONSES_GET_ENDPOINT}?requestId=${encodeURIComponent(requestId)}`,
-  )
+  const genericResponse = await getRawResponse(requestId)
 
-  // Occurs when the server hasn't received a response yet
-  if (response.status === 204) {
+  if (!genericResponse) {
+    // Stops any polling for this request
+    if (isRequestExpired(request)) {
+      removeRawResponse(requestId)
+      throw new Error('The VerusID request expired')
+    }
     return null
   }
 
-  if (!response.ok) {
-    throw new Error('Failed to fetch VerusID request response')
+  try {
+    const isValid =
+      await verusIdInterface.verifyGenericResponse(genericResponse)
+
+    if (!isValid) {
+      throw new Error('Invalid VerusID request response')
+    }
+
+    if (isRequestExpired(request)) {
+      throw new Error('The VerusID request expired')
+    }
+
+    if (!genericResponse.requestHash?.equals(request.getRawDataSha256())) {
+      throw new Error('VerusID response does not match the request')
+    }
+
+    const requiredSigner = getRequiredSigner(request)
+    if (
+      requiredSigner &&
+      genericResponse.signature?.identityID?.toIAddress() !== requiredSigner
+    ) {
+      throw new Error('VerusID response is not signed by the required VerusID')
+    }
+
+    return await decryptGenericResponse(genericResponse, requestIvk)
+  } finally {
+    removeRawResponse(requestId)
   }
-
-  const buffer = Buffer.from(await response.arrayBuffer())
-  const genericResponse = new GenericResponse()
-  genericResponse.fromBuffer(buffer)
-
-  const isValid = await verusIdInterface.verifyGenericResponse(genericResponse)
-
-  if (!isValid) {
-    throw new Error('Invalid VerusID request response')
-  }
-
-  if (!genericResponse.requestHash?.equals(request.getRawDataSha256())) {
-    throw new Error('VerusID response does not match the request')
-  }
-
-  return await decryptGenericResponse(genericResponse, requestIvk)
 }
 
 export function getRequestId(request: GenericRequest | null) {

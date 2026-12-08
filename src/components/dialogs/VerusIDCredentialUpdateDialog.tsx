@@ -1,5 +1,5 @@
 import {useEffect, useState} from 'react'
-import {View} from 'react-native'
+import {Linking, View} from 'react-native'
 import {Trans, useLingui} from '@lingui/react/macro'
 import {
   Credential,
@@ -17,7 +17,7 @@ import {
 } from '#/lib/verus/requests/identityUpdate'
 import {logger} from '#/logger'
 import {useVerusService} from '#/state/preferences/verus-service'
-import {useSigningAddressQuery} from '#/state/queries/verus/useSigningServiceInfoQuery'
+import {useCredentialScopeQuery} from '#/state/queries/verus/useCredentialScopeQuery'
 import {useVerusIdRequestQuery} from '#/state/queries/verus/useVerusIdRequestQuery'
 import {useSession} from '#/state/session'
 import {atoms as a, web} from '#/alf'
@@ -83,7 +83,7 @@ function Inner({initialPassword}: {initialPassword?: string}) {
   const [request, setRequest] = useState<GenericRequest | null>(null)
   const [requestIvk, setRequestIvk] = useState<Buffer | null>(null)
 
-  const {data: signingServiceInfo} = useSigningAddressQuery()
+  const {data: credentialScope} = useCredentialScopeQuery()
 
   const {
     data: requestResponse,
@@ -178,7 +178,7 @@ function Inner({initialPassword}: {initialPassword?: string}) {
       return
     }
 
-    if (!signingServiceInfo?.signingAddress) {
+    if (!credentialScope) {
       setError(l`Unable to get the signing service identity address`)
       return
     }
@@ -197,7 +197,7 @@ function Inner({initialPassword}: {initialPassword?: string}) {
                 version: Credential.VERSION_CURRENT.toNumber(),
                 credentialkey: IDENTITY_CREDENTIAL_PLAINLOGIN.vdxfid,
                 credential: [email, password],
-                scopes: [signingServiceInfo.signingAddress],
+                scopes: [credentialScope],
               },
             },
           ],
@@ -208,21 +208,14 @@ function Inner({initialPassword}: {initialPassword?: string}) {
         identityJSON,
       })
 
-      if (IS_WEB) {
-        const {request: signedRequest, requestIvk: newRequestIvk} =
-          await createAndSignGenericRequest(verusIdInterface, ordinals)
+      const {request: signedRequest, requestIvk: newRequestIvk} =
+        await createAndSignGenericRequest(verusIdInterface, ordinals)
 
-        setDeeplinkUri(signedRequest.toWalletDeeplinkUri())
+      setDeeplinkUri(signedRequest.toWalletDeeplinkUri())
 
-        setRequestIvk(newRequestIvk)
-        setRequest(signedRequest)
-        setStage(Stages.AwaitingResponse)
-      } else if (IS_NATIVE) {
-        // Mobile implementation will be different
-        // This is a placeholder for the actual implementation
-        setError(l`Mobile support coming soon`)
-        setIsProcessing(false)
-      }
+      setRequestIvk(newRequestIvk)
+      setRequest(signedRequest)
+      setStage(Stages.AwaitingResponse)
     } catch (e: unknown) {
       const errMsg =
         e instanceof Error ? e.toString() : `Unable to contact the service`
@@ -240,8 +233,15 @@ function Inner({initialPassword}: {initialPassword?: string}) {
   }
 
   const onOpenDeeplink = () => {
-    if (deeplinkUri) {
+    if (!deeplinkUri) return
+    if (IS_WEB) {
       window.location.href = deeplinkUri
+    } else {
+      Linking.openURL(deeplinkUri).catch(() => {
+        setError(
+          l`Unable to open Verus Mobile. Please make sure it is installed.`,
+        )
+      })
     }
   }
 

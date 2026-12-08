@@ -594,7 +594,11 @@ export const LoginForm = ({
     if (IS_WEB) {
       window.location.href = loginUri
     } else {
-      void Linking.openURL(loginUri)
+      Linking.openURL(loginUri).catch(() => {
+        setError(
+          l`Unable to open Verus Mobile. Please make sure it is installed.`,
+        )
+      })
     }
   }
 

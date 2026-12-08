@@ -1,5 +1,5 @@
 import {useState} from 'react'
-import {View} from 'react-native'
+import {Linking, View} from 'react-native'
 import {Trans, useLingui} from '@lingui/react/macro'
 import {type GenericRequest} from 'verus-typescript-primitives'
 
@@ -128,11 +128,6 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
   }
 
   const onGetKeys = async () => {
-    if (IS_NATIVE) {
-      setLocalError(l`Mobile support coming soon`)
-      return
-    }
-
     if (currentAccount?.type !== 'vsky') {
       setLocalError(
         l`You must be signed in with a VerusID to get encryption keys.`,
@@ -179,8 +174,15 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
   }
 
   const onOpenDeeplink = () => {
-    if (deeplinkUri) {
+    if (!deeplinkUri) return
+    if (IS_WEB) {
       window.location.href = deeplinkUri
+    } else {
+      Linking.openURL(deeplinkUri).catch(() => {
+        setLocalError(
+          l`Unable to open Verus Mobile. Please make sure it is installed.`,
+        )
+      })
     }
   }
 
@@ -277,7 +279,7 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
             label={l`Open encryption keys deeplink`}
             color="primary"
             size="large"
-            disabled={isProcessing || !IS_WEB}
+            disabled={isProcessing}
             onPress={onOpenDeeplink}>
             <ButtonText>
               <Trans>Open Verus Wallet</Trans>
