@@ -802,9 +802,13 @@ export const LoginForm = ({
           </TextField.LabelText>
           <Text
             style={[a.mt_xs, a.mb_sm, a.text_sm, t.atoms.text_contrast_medium]}>
-            <Trans>Scan the QR code below or press Sign in to continue</Trans>
+            {IS_WEB ? (
+              <Trans>Scan the QR code below or press Sign in to continue</Trans>
+            ) : (
+              <Trans>Press Sign in to continue</Trans>
+            )}
           </Text>
-          {loginUri && (
+          {IS_WEB && loginUri && (
             <View style={[a.align_center, a.py_lg]}>
               <QrCodeInner link={loginUri} useBackupSVG={false} />
             </View>

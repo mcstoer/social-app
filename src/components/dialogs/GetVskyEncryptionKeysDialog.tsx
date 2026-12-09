@@ -118,7 +118,9 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
     },
     AwaitingResponse: {
       title: l`Awaiting confirmation`,
-      message: l`Scan the QR code below or press Open Verus Wallet to get your keys.`,
+      message: IS_WEB
+        ? l`Scan the QR code below or press Open Verus Wallet to get your keys.`
+        : l`Press Open Verus Wallet to get your keys.`,
     },
     Done: {
       title: l`Encryption keys retrieved`,
@@ -237,7 +239,7 @@ function Inner({onSuccess}: {onSuccess?: () => void}) {
         </View>
       ) : stage === Stages.AwaitingResponse ? (
         <>
-          {deeplinkUri && (
+          {IS_WEB && deeplinkUri && (
             <View style={[a.align_center, a.py_lg]}>
               <QrCodeInner link={deeplinkUri} useBackupSVG={false} />
             </View>

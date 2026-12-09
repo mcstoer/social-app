@@ -108,7 +108,9 @@ function Inner({initialPassword}: {initialPassword?: string}) {
     },
     AwaitingResponse: {
       title: l`Awaiting confirmation`,
-      message: l`Scan the QR code below or press Open Verus Wallet to confirm the update.`,
+      message: IS_WEB
+        ? l`Scan the QR code below or press Open Verus Wallet to confirm the update.`
+        : l`Press Open Verus Wallet to confirm the update.`,
     },
     Done: {
       title: l`Update confirmed`,
@@ -309,7 +311,7 @@ function Inner({initialPassword}: {initialPassword?: string}) {
         </View>
       ) : stage === Stages.AwaitingResponse ? (
         <>
-          {deeplinkUri && (
+          {IS_WEB && deeplinkUri && (
             <View style={[a.align_center, a.py_lg]}>
               <QrCodeInner link={deeplinkUri} useBackupSVG={false} />
             </View>

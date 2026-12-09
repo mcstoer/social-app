@@ -246,7 +246,9 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
     },
     AwaitingResponse: {
       title: l`Awaiting confirmation`,
-      message: l`Scan the QR code below or press Open Verus Wallet to sign the linking details with your VerusID ${rfqn}.`,
+      message: IS_WEB
+        ? l`Scan the QR code below or press Open Verus Wallet to sign the linking details with your VerusID ${rfqn}.`
+        : l`Press Open Verus Wallet to sign the linking details with your VerusID ${rfqn}.`,
     },
     ConfirmPost: {
       title: l`Confirm your VerusID link`,
@@ -384,7 +386,7 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
         </View>
       ) : stage === Stages.AwaitingResponse ? (
         <>
-          {deeplinkUri && (
+          {IS_WEB && deeplinkUri && (
             <View style={[a.align_center, a.py_lg]}>
               <QrCodeInner link={deeplinkUri} useBackupSVG={false} />
             </View>
