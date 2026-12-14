@@ -15,10 +15,12 @@ export const createGetEncryptionKeysQueryKey = (requestId: string) => [
 
 export function useGetEncryptionKeysQuery({
   request,
+  requestIvk,
   ivk,
   enabled = true,
 }: {
   request: GenericRequest | null
+  requestIvk: Buffer | null
   ivk: Buffer | null
   enabled?: boolean
 }) {
@@ -26,11 +28,12 @@ export function useGetEncryptionKeysQuery({
   const requestId = request?.requestID?.toAddress() ?? ''
 
   return useQuery<EncryptionKeysResponse | null>({
-    enabled: enabled && !!request && !!ivk && !!requestId,
+    enabled: enabled && !!request && !!requestIvk && !!ivk && !!requestId,
     queryKey: createGetEncryptionKeysQueryKey(requestId),
     queryFn: async () => {
       const response = await getVerusIdRequestResponse({
-        requestId,
+        request: request!,
+        requestIvk: requestIvk!,
         verusIdInterface,
       })
 
@@ -40,7 +43,8 @@ export function useGetEncryptionKeysQuery({
 
       return await processEncryptionKeysResponse(request!, response, ivk!)
     },
-    refetchInterval: query => (query.state.data ? false : 1000),
+    refetchInterval: query =>
+      query.state.data || query.state.error ? false : 1000,
     staleTime: 0,
     retry: false,
   })

@@ -1,7 +1,6 @@
 import {
   type AppEncryptionRequestOrdinalVDXFObject,
   type AuthenticationRequestOrdinalVDXFObject,
-  AuthenticationResponseOrdinalVDXFObject,
   Credential,
   DATA_TYPE_OBJECT_CREDENTIAL,
   type DataResponseOrdinalVDXFObject,
@@ -63,7 +62,10 @@ export async function generateLoginRequestOrdinals(
 
   const loginCredentials: UserDataRequestOptions = {
     searchDataKey: [
-      {[IDENTITY_CREDENTIAL_PLAINLOGIN.vdxfid]: 'Login Credentials'},
+      {
+        // Use a stubbed value until it needs to be something specific for the receiving wallets.
+        [IDENTITY_CREDENTIAL_PLAINLOGIN.vdxfid]: Buffer.alloc(32),
+      },
     ],
     dataType: UserDataRequestDetails.FULL_DATA,
     requestType: UserDataRequestDetails.CREDENTIAL,
@@ -86,17 +88,6 @@ export async function processLoginResponse(
   getIdentity: (identity: string) => Promise<VerusGetIdentityQueryResult>,
   ivk: Buffer,
 ): Promise<LoginResponse> {
-  // Just having the auth detail exist is enough for the response to be for signing in.
-  const authOrdinal = response.details.find(
-    (ordinal): ordinal is AuthenticationResponseOrdinalVDXFObject =>
-      ordinal instanceof AuthenticationResponseOrdinalVDXFObject,
-  )
-
-  if (!authOrdinal) {
-    throw new Error('Found no authentication response in the login response')
-  }
-
-  // Process the response and details to allow for simple data to the UI.
   const signature = response.signature
 
   if (!signature) {

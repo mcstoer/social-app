@@ -65,7 +65,7 @@ module.exports = function (_config) {
       version: VERSION,
       name: 'Bluesky',
       slug: 'bluesky',
-      scheme: 'bluesky',
+      scheme: ['bluesky', 'verussky'],
       owner: 'blueskysocial',
       runtimeVersion: {
         policy: 'appVersion',

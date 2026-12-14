@@ -1,4 +1,4 @@
-import {useCallback, useMemo} from 'react'
+import {useCallback} from 'react'
 import {type DidString} from '@atproto/syntax'
 import {useQuery, useQueryClient} from '@tanstack/react-query'
 
@@ -8,9 +8,7 @@ import {
 } from '#/lib/verus/accountLinking'
 import {useVerusService} from '#/state/preferences'
 import {GCTIME, STALE} from '#/state/queries'
-import {useProfileQuery} from '#/state/queries/profile'
 import {useResolveDidQuery} from '#/state/queries/resolve-uri'
-import {useSearchPostsV2Query} from '#/state/queries/search-posts-v2'
 import {createQueryKey} from '#/state/queries/util'
 import {useAppviewClient} from '#/state/session'
 import {app} from '#/lexicons'
@@ -69,37 +67,42 @@ export function useLinkedVerusIDQuery(
   name?: string,
   enabled?: boolean,
 ) {
+  const client = useAppviewClient()
   const {verusIdInterface} = useVerusService()
   const {data: resolvedDid} = useResolveDidQuery(name)
 
-  const {data: results} = useSearchPostsV2Query({
-    query: linkIdentifier,
-    sort: 'latest',
-    filters: {author: resolvedDid},
-    enabled: (enabled ?? true) && !!resolvedDid,
-  })
-
-  const posts = useMemo(() => {
-    return results?.pages.flatMap(page => page.posts) || []
-  }, [results])
-
-  const {data: profile} = useProfileQuery({
-    did: resolvedDid,
-  })
-
-  const isEnabled = (enabled ?? true) && !!results && !!profile && !!resolvedDid
+  const isEnabled = (enabled ?? true) && !!resolvedDid
 
   const linkedVerusIDQuery = useQuery({
     enabled: isEnabled,
     staleTime: STALE.MINUTES.FIVE,
     gcTime: GCTIME.INFINITY,
     queryKey: createLinkedVerusIDQueryKey(resolvedDid || ''),
+    // Get fresh posts then check for the link.
     queryFn: async (): Promise<VerusIdLink | null> => {
-      return checkIfLinkedVerusID(
-        posts,
+      const did = resolvedDid as DidString
+      const profile = await client.call(app.bsky.actor.getProfile, {
+        actor: did,
+      })
+      const handle = profile.handle
+
+      if (!handle) {
+        return null
+      }
+
+      const searchRes = await client.call(app.bsky.feed.searchPostsV2, {
+        query: linkIdentifier,
+        authors: [did],
+        limit: 25,
+        sort: 'recent',
+        allTime: true,
+      })
+
+      return await checkIfLinkedVerusID(
+        searchRes.posts,
         linkIdentifier,
         verusIdInterface,
-        profile?.handle,
+        handle,
       )
     },
   })
