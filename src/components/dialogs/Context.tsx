@@ -1,6 +1,7 @@
 import {createContext, useContext, useMemo, useState} from 'react'
 
 import {type AgeAssuranceRedirectDialogState} from '#/components/ageAssurance/AgeAssuranceRedirectDialog'
+import {type AtmosphereFirstActionSubject} from '#/components/atmosphere/Dialogs/AtmosphereFirstActionWelcomeDialog'
 import * as Dialog from '#/components/Dialog'
 import {type Screen} from '#/components/dialogs/EmailDialog/types'
 import {type ReportSubject} from '#/components/moderation/ReportDialog'
@@ -50,6 +51,7 @@ type ControlsContext = {
     subject: ReportSubject
     onAfterSubmit?: ReportDialogProps['onAfterSubmit']
   }>
+  atmosphereFirstActionWelcomeDialogControl: StatefulControl<AtmosphereFirstActionSubject>
 }
 
 const ControlsContext = createContext<ControlsContext | null>(null)
@@ -101,6 +103,8 @@ export function Provider({children}: React.PropsWithChildren<{}>) {
     subject: ReportSubject
     onAfterSubmit?: ReportDialogProps['onAfterSubmit']
   }>()
+  const atmosphereFirstActionWelcomeDialogControl =
+    useStatefulDialogControl<AtmosphereFirstActionSubject>()
 
   const ctx = useMemo<ControlsContext>(
     () => ({
@@ -116,6 +120,7 @@ export function Provider({children}: React.PropsWithChildren<{}>) {
       saveEncryptionKeysDialogControl,
       getVskyEncryptionKeysDialogControl,
       reportDialogControl,
+      atmosphereFirstActionWelcomeDialogControl,
     }),
     [
       mutedWordsDialogControl,
@@ -130,6 +135,7 @@ export function Provider({children}: React.PropsWithChildren<{}>) {
       saveEncryptionKeysDialogControl,
       getVskyEncryptionKeysDialogControl,
       reportDialogControl,
+      atmosphereFirstActionWelcomeDialogControl,
     ],
   )
 
