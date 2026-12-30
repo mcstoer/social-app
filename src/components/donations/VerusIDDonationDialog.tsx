@@ -1,5 +1,5 @@
 import {useState} from 'react'
-import {View} from 'react-native'
+import {Linking, View} from 'react-native'
 import {msg} from '@lingui/core/macro'
 import {useLingui} from '@lingui/react'
 import {Trans} from '@lingui/react/macro'
@@ -16,6 +16,8 @@ import * as TextField from '#/components/forms/TextField'
 import * as Toggle from '#/components/forms/Toggle'
 import {QrCodeInner} from '#/components/StarterPack/QrCode'
 import {Text} from '#/components/Typography'
+import {IS_WEB} from '#/env'
+import {parseDonationAmount} from './parseDonationAmount'
 
 enum Stage {
   Options = 'Options',
@@ -66,9 +68,11 @@ function Inner({identity}: {identity: string}) {
     },
     QRCode: {
       title: _(msg`Send donation`),
-      message: _(
-        msg`Scan the QR code with your Verus wallet to send the donation.`,
-      ),
+      message: IS_WEB
+        ? _(
+            msg`Scan the QR code with your Verus wallet, or open the wallet on this device, to send the donation.`,
+          )
+        : _(msg`Open your Verus wallet to send the donation.`),
     },
   }
 
@@ -154,8 +158,8 @@ function OptionsStage({
         !!customCurrency &&
         !!customAmount
       ) {
-        const parsedAmount = parseFloat(customAmount)
-        if (isNaN(parsedAmount) || parsedAmount <= 0) {
+        const parsedAmount = parseDonationAmount(customAmount)
+        if (parsedAmount === null) {
           setError(_(msg`Please enter a valid amount`))
           return
         }
@@ -180,14 +184,14 @@ function OptionsStage({
       }
       const destinationId = identityRes.result.identity.identityaddress
 
-      const signedInvoice = await createAndSignVerusPayInvoice(
+      const signedRequest = await createAndSignVerusPayInvoice(
         verusIdInterface,
         destinationId,
         currencyId,
         amount,
       )
 
-      onReady(signedInvoice.toWalletDeeplinkUri())
+      onReady(signedRequest.toWalletDeeplinkUri())
     } catch {
       setError(_(msg`Failed to generate invoice`))
     } finally {
@@ -306,12 +310,43 @@ function QRCodeStage({
   onBack: () => void
 }) {
   const {_} = useLingui()
+  const [error, setError] = useState('')
+
+  const onOpenDeeplink = () => {
+    setError('')
+    if (IS_WEB) {
+      window.location.href = deeplinkUri
+    } else {
+      Linking.openURL(deeplinkUri).catch(() => {
+        setError(
+          _(
+            msg`Unable to open Verus Mobile. Please make sure it is installed.`,
+          ),
+        )
+      })
+    }
+  }
 
   return (
     <View style={[a.gap_md]}>
-      <View style={[a.align_center, a.py_lg]}>
-        <QrCodeInner link={deeplinkUri} useBackupSVG={false} />
-      </View>
+      {IS_WEB ? (
+        <View style={[a.align_center, a.py_lg]}>
+          <QrCodeInner link={deeplinkUri} useBackupSVG={false} />
+        </View>
+      ) : null}
+
+      {error ? <Admonition type="error">{error}</Admonition> : null}
+
+      <Button
+        label={_(msg`Open Verus Wallet`)}
+        color="primary"
+        size="large"
+        onPress={onOpenDeeplink}
+        testID="donationOpenWalletButton">
+        <ButtonText>
+          <Trans>Open Verus Wallet</Trans>
+        </ButtonText>
+      </Button>
 
       <Button
         label={_(msg`Back`)}

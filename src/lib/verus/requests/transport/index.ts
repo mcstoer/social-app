@@ -58,6 +58,7 @@ export async function signGenericRequest(
   request: GenericRequest,
 ): Promise<GenericRequest> {
   const signingAddress = getSigningAddress()
+  // TEMP: Replace this with the app specific ID mechanism.
   const wif = process.env.EXPO_PUBLIC_WIF
 
   if (!wif) {

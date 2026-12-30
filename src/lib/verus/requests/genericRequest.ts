@@ -13,29 +13,33 @@ import {generateEncryptionChannel} from '#/lib/verus/requests/encryptionChannel'
 import {RESPONSE_URIS, signGenericRequest} from '#/lib/verus/requests/transport'
 import {DEFAULT_CHAIN, VERUSSKY_APP_ID} from '#/env/verussky'
 
+function getBaseParams(ordinals: OrdinalVDXFObject[]): GenericRequestInterface {
+  const isTestnet = DEFAULT_CHAIN === 'VRSCTEST'
+
+  return {
+    createdAt: new BN((Date.now() / 1000).toFixed(0)),
+    details: ordinals,
+    flags: isTestnet
+      ? GenericRequest.BASE_FLAGS.or(GenericRequest.FLAG_IS_TESTNET)
+      : GenericRequest.BASE_FLAGS,
+  }
+}
+
 async function createGenericRequest(
   verusIdInterface: VerusIdInterface,
   ordinals: OrdinalVDXFObject[],
   encryptResponseToAddress: SaplingPaymentAddress,
 ) {
-  const isTestnet = DEFAULT_CHAIN === 'VRSCTEST'
-
-  const params: GenericRequestInterface = {
+  return await verusIdInterface.createGenericRequest({
+    ...getBaseParams(ordinals),
     requestID: generateRequestID(),
-    createdAt: new BN((Date.now() / 1000).toFixed(0)),
     responseURIs: RESPONSE_URIS,
-    details: ordinals,
     appOrDelegatorID: CompactIAddressObject.fromAddress(
       VERUSSKY_APP_ID,
       DEFAULT_CHAIN,
     ),
     encryptResponseToAddress,
-    flags: isTestnet
-      ? GenericRequest.BASE_FLAGS.or(GenericRequest.FLAG_IS_TESTNET)
-      : GenericRequest.BASE_FLAGS,
-  }
-
-  return await verusIdInterface.createGenericRequest(params)
+  })
 }
 
 export interface SignedGenericRequest {
@@ -61,4 +65,18 @@ export async function createAndSignGenericRequest(
     request: await signGenericRequest(verusIdInterface, request),
     requestIvk: ivk,
   }
+}
+
+/**
+ * For requests that get no response, like payments, leave out the request ID so
+ * we don't wait for a response.
+ */
+export async function createAndSignOneWayRequest(
+  verusIdInterface: VerusIdInterface,
+  ordinals: OrdinalVDXFObject[],
+): Promise<GenericRequest> {
+  const request = await verusIdInterface.createGenericRequest(
+    getBaseParams(ordinals),
+  )
+  return await signGenericRequest(verusIdInterface, request)
 }

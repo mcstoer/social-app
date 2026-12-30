@@ -2,26 +2,33 @@ import {
   BigNumber,
   DEST_ID,
   fromBase58Check,
+  type GenericRequest,
   TransferDestination,
-  VerusPayInvoice,
   VerusPayInvoiceDetails,
+  VerusPayInvoiceDetailsOrdinalVDXFObject,
 } from 'verus-typescript-primitives'
 import {type VerusIdInterface} from 'verusid-ts-client'
 
-import {LOCAL_DEV_VSKY_SERVER} from '#/lib/constants'
-import {VERUSSKY_CONFIG} from '#/env/verussky'
+import {createAndSignOneWayRequest} from '#/lib/verus/requests/genericRequest'
+import {DEFAULT_CHAIN} from '#/env/verussky'
 
 const AMOUNT_TO_SATS = 100000000 // 10^8
 const MAX_ESTIMATED_SLIPPAGE = new BigNumber(0.05 * AMOUNT_TO_SATS, 10)
 
-async function createVerusPayInvoice(
-  idInterface: VerusIdInterface,
+function createVerusPayInvoiceDetails(
   destinationId: string,
   currencyId: string,
   amount?: number,
-): Promise<VerusPayInvoice> {
+): VerusPayInvoiceDetails {
+  const hasAmount = amount !== undefined
+  // Round since the product can be fractional, e.g. for 0.29.
+  const sats = hasAmount ? Math.round(amount * AMOUNT_TO_SATS) : undefined
+  if (sats !== undefined && !(sats >= 1 && Number.isSafeInteger(sats))) {
+    throw new Error('Invalid amount')
+  }
+
   const details = new VerusPayInvoiceDetails({
-    amount: amount ? new BigNumber(amount * AMOUNT_TO_SATS, 10) : undefined,
+    amount: sats ? new BigNumber(sats.toString(), 10) : undefined,
     destination: new TransferDestination({
       type: DEST_ID,
       destinationBytes: fromBase58Check(destinationId).hash,
@@ -31,35 +38,14 @@ async function createVerusPayInvoice(
   })
 
   details.setFlags({
-    acceptsAnyAmount: !amount,
+    acceptsAnyAmount: !hasAmount,
     // Conversions aren't allowed for unknown amounts.
-    acceptsConversion: !!amount,
-    isTestnet: !VERUSSKY_CONFIG.isMainnet,
+    acceptsConversion: hasAmount,
+    // The invoice and the request must be for the same network.
+    isTestnet: DEFAULT_CHAIN === 'VRSCTEST',
   })
 
-  const inv = await idInterface.createVerusPayInvoice(details)
-  return inv
-}
-
-async function signVerusPayInvoice(
-  invoice: VerusPayInvoice,
-): Promise<VerusPayInvoice> {
-  const response = await fetch(
-    `${LOCAL_DEV_VSKY_SERVER}/api/v1/invoices/sign`,
-    {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(invoice.toJson()),
-    },
-  )
-
-  if (!response.ok) {
-    const body = (await response.json()) as {error?: string}
-    throw new Error(body.error || 'Failed to sign invoice')
-  }
-
-  const data = await response.json()
-  return VerusPayInvoice.fromJson(data)
+  return details
 }
 
 export async function createAndSignVerusPayInvoice(
@@ -67,12 +53,9 @@ export async function createAndSignVerusPayInvoice(
   destinationId: string,
   currency: string,
   amount?: number,
-) {
-  const invoice = await createVerusPayInvoice(
-    idInterface,
-    destinationId,
-    currency,
-    amount,
-  )
-  return await signVerusPayInvoice(invoice)
+): Promise<GenericRequest> {
+  const details = createVerusPayInvoiceDetails(destinationId, currency, amount)
+  return await createAndSignOneWayRequest(idInterface, [
+    new VerusPayInvoiceDetailsOrdinalVDXFObject({data: details}),
+  ])
 }
