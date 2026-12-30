@@ -74,6 +74,12 @@ module.exports = function (_config) {
       userInterfaceStyle: 'automatic',
       primaryColor: '#006AFF',
       ios: {
+        /*
+         * SDK 59 prebuilds iOS with Swift Package Manager by default. Several
+         * of our native deps (e.g. react-native-mmkv, react-native-webview)
+         * can't be built with it yet - see APP-4320.
+         */
+        useCocoaPods: true,
         supportsTablet: true,
         bundleIdentifier: 'xyz.blueskyweb.app',
         appleTeamId: process.env.EXPO_APPLE_TEAM_ID,
@@ -365,6 +371,24 @@ module.exports = function (_config) {
               outputDir: './assets/nano-icons/nanoicons',
               fontFamily: `icons-${lane}`,
             })),
+            /*
+             * The same SVGs as native symbols, for UI that can't render a
+             * React component, e.g. `InlineMenu`. Custom SF Symbols
+             * in the asset catalog on iOS, VectorDrawables on Android. Built
+             * at prebuild, so the output is not committed.
+             */
+            symbolSets: ['ui', 'brands', 'community'].map(lane => ({
+              inputDir: `./assets/icons/${lane}`,
+              outputDir: './assets/nano-icons/symbols',
+              name: `icons-${lane}`,
+              /*
+               * Size by the viewBox, padding included, like the font icons.
+               * Android menus expect Material's padded 24dp box, and
+               * `@expo/ui` ignores the translating `<group>` a content fit
+               * needs.
+               */
+              fit: 'viewBox',
+            })),
           },
         ],
         /*
@@ -374,17 +398,6 @@ module.exports = function (_config) {
          */
         './plugins/withAndroidStylesSystemBarsPlugin.js',
         ['expo-navigation-bar', {enforceContrast: false}],
-        /*
-         * Expo runs Gradle mods in reverse registration order. Keep Bitdrift
-         * before Sentry so its plugins block is prepended after Sentry's apply
-         * statement and remains at the top, as required by Gradle.
-         */
-        [
-          '@bitdrift/react-native',
-          {
-            networkInstrumentation: true,
-          },
-        ],
         ...(USE_SENTRY
           ? [
               /** @type {[string, any]} */ ([
@@ -431,6 +444,8 @@ module.exports = function (_config) {
             icon: './assets/icon-android-notification.png',
             color: '#1185fe',
             sounds: PLATFORM === 'ios' ? ['assets/dm.aiff'] : ['assets/dm.mp3'],
+            // Must match FALLBACK_CHANNEL_ID in src/lib/notifications/channels.ts
+            defaultChannel: 'expo_notifications_fallback_notification_channel',
           },
         ],
         './plugins/starterPackAppClipExtension/withStarterPackAppClip.js',
@@ -449,6 +464,7 @@ module.exports = function (_config) {
         './plugins/withAndroidStylesAccentColorPlugin.js',
         './plugins/withAndroidNoJitpackPlugin.js',
         './plugins/withAndroidPreparedTextLayoutPlugin.js',
+        './plugins/withAndroidEarlyReactHostStartPlugin.js',
         './plugins/withAndroidComposeVersion.js',
         './plugins/withIOSWindowingControlStyle.js',
         './plugins/shareExtension/withShareExtensions.js',

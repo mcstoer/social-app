@@ -81,6 +81,7 @@ export type CommonNavigatorParams = {
   ProfileLabelerLikedBy: {name: string}
   Debug: {story?: string} | undefined
   DebugMod: undefined
+  DebugComposer: undefined
   SharedPreferencesTester: undefined
   Log: undefined
   Support: undefined
@@ -97,6 +98,7 @@ export type CommonNavigatorParams = {
   AccessibilitySettings: undefined
   AppearanceSettings: undefined
   BetaFeaturesSettings: undefined
+  InternalSettings: undefined
   AccountSettings: undefined
   VerusServicesSettings: undefined
   AutomationLabelSettings: undefined
@@ -112,7 +114,7 @@ export type CommonNavigatorParams = {
   InviteScanner: undefined
   Search: SearchParams
   Hashtag: {tag: string; author?: string}
-  Topic: {topic: string}
+  TopicFeed: {value?: string}
   MessagesConversation: {
     conversation: string
     /** A post URI to stage as a quoted-post embed. */

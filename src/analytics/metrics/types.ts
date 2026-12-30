@@ -5,18 +5,23 @@
 import {type Platform} from 'react-native'
 
 import {type NotificationReason} from '#/lib/hooks/useNotificationHandler'
-import {type VideoCompressSkipReason} from '#/lib/media/video/types'
+import {
+  type VideoAbandonReason,
+  type VideoCompressSkipReason,
+  type VideoValidationFailure,
+} from '#/lib/media/video/types'
 import {type GroupedNotificationsFeed} from '#/state/queries/notifications/grouped/types'
 import {type NotificationType} from '#/state/queries/notifications/types'
 import {type FeedDescriptor} from '#/state/queries/post-feed'
 import {
   type AtmosphereAppMetricContext,
   type AtmosphereContentMetricContext,
-  type AtmosphereInterstitial,
+  type AtmosphereFeedInterstitial,
+  type AtmosphereMenu,
   type AtmosphereMetricContext,
   type AtmosphereProfilePressSource,
   type AtmosphereTab,
-} from '#/screens/Atmosphere/metrics/types'
+} from '#/components/atmosphere/metrics/types'
 import {type SharePlatformId} from '#/components/ShareDialog/catalog'
 import {
   type OpenSharePlatformStep,
@@ -524,6 +529,13 @@ export type Events = {
     signupDuration: number
     fieldErrorsTotal: number
     backgroundCount: number
+  }
+  // A composer write was sent but its outcome is unknown: it may have
+  // committed. videoUploadIds joins the videos it carried to their funnels.
+  'composer:publish:uncertain': {
+    postCount: number
+    videoUploadIds: string[]
+    errorClass: string
   }
   'post:create': {
     imageCount: number
@@ -1634,17 +1646,11 @@ export type Events = {
    */
   'atmosphere:tab:displayed': {
     tab: AtmosphereTab
-    /** The tab switched from. Unset for `focus`. */
-    previousTab?: AtmosphereTab
     /**
-     * - `focus`: the screen gained focus, or mounted, on the tab.
-     * - `tap`: the user pressed the tab.
-     * - `swipe`: the user swiped the pager to the tab, which only native
-     *   does.
-     * - `seeMoreApps`: the featured apps interstitial's "View all apps"
-     *   opened Apps.
+     * The tab switched from. Unset when the screen gained focus, or mounted,
+     * on the tab.
      */
-    reason: 'focus' | 'tap' | 'swipe' | 'seeMoreApps'
+    previousTab?: AtmosphereTab
   }
   /**
    * Time with the tab selected, the screen focused, and the app in the
@@ -1664,10 +1670,26 @@ export type Events = {
     endReason: 'switched' | 'blurred' | 'backgrounded'
   }
   /**
-   * Activity feed rows and the activity list only, not content inside
-   * interstitials or the live now row. Each uri counts once until its list is
-   * unmounted, regardless of position or activity group. Switching tabs does
+   * How a tab's or activity list's first load went for the user, logged once
+   * per mount, when its outcome is in view. A load that settles while the
+   * user is away logs when they come back.
+   */
+  'atmosphere:content:loaded': AtmosphereMetricContext & {
+    state: 'populated' | 'empty' | 'error'
+    itemCount: number
+  }
+  /** The user pulled to refresh a tab or activity list. */
+  'atmosphere:content:refresh': AtmosphereMetricContext
+  /**
+   * Activity feed rows, including each card in an actor group, the activity
+   * list, and cards in the recommended publications interstitial. Each uri
+   * counts once until its list is unmounted, regardless of position or
+   * activity group, and separately in each interstitial. Switching tabs does
    * not reset the count.
+   *
+   * Interstitial cards over-count: once the interstitial's slot is seen (see
+   * `atmosphere:interstitial:seen`) and its cards have loaded, every card in
+   * the carousel counts, including ones scrolled out of view.
    *
    * List waits 500 ms. Native needs 40% of the row visible; web needs any part
    * visible above the bottom 200px of the browser viewport. The platforms use
@@ -1682,70 +1704,25 @@ export type Events = {
    * The user pressed a content card. Repeated presses count again. `external`
    * does not confirm that its site or app opened, or that the content was read.
    *
-   * Presses can occur without an impression, including content in
-   * interstitials and the live now row, and revealed blurred cards. Dividing presses by impressions does not give the share of
-   * shown cards that were pressed. Opening an article from an iOS link preview
-   * is not counted (bluesky-social/toolbox#95; not tested on-device).
+   * Presses can occur without an impression, including revealed blurred
+   * cards, the live now row and post embeds. Dividing presses by impressions
+   * does not give the share of shown cards that were pressed. Opening an
+   * article from an iOS link preview is not counted
+   * (bluesky-social/toolbox#95; not tested on-device).
    */
-  'atmosphere:content:press': AtmosphereContentMetricContext & {
-    /** Always `external`, kept so existing queries keep working. */
-    destination: 'external'
-    /**
-     * - `card`: the card itself.
-     * - `publication`: an article card's publication name or icon, which
-     *   opens the publication rather than the article.
-     */
-    source: 'card' | 'publication'
-  }
+  'atmosphere:content:press': AtmosphereContentMetricContext
   /**
    * The signed-in user recommended, favorited or subscribed to content, or
-   * undid it. Logged per accepted press; rapid presses can cancel each other's
-   * writes, so this counts intent, not records written.
+   * undid it, in Atmosphere or a post embed (`surface: 'postEmbed'`, with
+   * `postUri` and `feedDescriptor`). Logged per accepted press; rapid presses
+   * can cancel each other's writes, so this counts intent, not records
+   * written.
    */
   'atmosphere:content:action': AtmosphereContentMetricContext & {
     kind: 'recommend' | 'favorite' | 'subscribe'
     action: 'add' | 'remove'
     source: 'card' | 'cardMenu'
   }
-  /** The user pressed a link to someone's profile. */
-  'atmosphere:profile:press': AtmosphereMetricContext & {
-    profileDid: string
-    source: AtmosphereProfilePressSource
-  }
-  /** The user pressed a section's "See more", which switches tabs. */
-  'atmosphere:section:seeMore': AtmosphereMetricContext & {
-    section: 'apps'
-    destinationTab: 'apps'
-  }
-  /** The user opened an Apps tab card's details dialog. */
-  'atmosphere:app:detailsOpened': AtmosphereAppMetricContext
-  /** The user pressed an app's website link. Does not confirm it opened. */
-  'atmosphere:app:websitePressed': AtmosphereAppMetricContext & {
-    source: 'featuredCard' | 'appDialog'
-  }
-  /** The user pressed an app's Bluesky profile link. */
-  'atmosphere:app:profilePressed': AtmosphereAppMetricContext & {
-    source: 'featuredCard' | 'appDialog'
-  }
-  /** The user picked another category in the Apps tab. */
-  'atmosphere:apps:categorySelected': AtmosphereMetricContext & {
-    /** Category key, e.g. `writing`, or `all`. */
-    category: string
-    previousCategory: string
-    /** Apps shown in the new category. */
-    resultCount: number
-  }
-  /**
-   * How a tab's or activity list's first load went for the user, logged once
-   * per mount, when its outcome is in view. A load that settles while the
-   * user is away logs when they come back.
-   */
-  'atmosphere:content:loaded': AtmosphereMetricContext & {
-    state: 'populated' | 'empty' | 'error'
-    itemCount: number
-  }
-  /** The user pulled to refresh a tab or activity list. */
-  'atmosphere:content:refresh': AtmosphereMetricContext
   /**
    * Activity or the activity list added a page after the initial load.
    * Initial/cached pages and refetches with no added pages do not count.
@@ -1759,14 +1736,18 @@ export type Events = {
     /** Rows through this page, not unique content or impressions. */
     totalItemCount: number
   }
-  /** The user opened a content card's options menu. */
-  'atmosphere:menu:opened': AtmosphereContentMetricContext
+  /** The user opened one of a content card's menus. */
+  'atmosphere:menu:opened': AtmosphereContentMetricContext & {
+    menu: AtmosphereMenu
+  }
   /**
-   * The user picked an action from a content card's options menu. This is
+   * The user picked an action from one of a content card's menus. This is
    * intent, e.g. `createPost` opens the composer, but doesn't mean they
-   * posted, and `report` opens the report dialog.
+   * posted, and `report` opens the report dialog. `showMore` and `showLess`
+   * send feedback to the feed.
    */
   'atmosphere:menu:action': AtmosphereContentMetricContext & {
+    menu: AtmosphereMenu
     action:
       | 'share'
       | 'copyLink'
@@ -1775,39 +1756,95 @@ export type Events = {
       | 'viewExternal'
       | 'viewProfile'
       | 'report'
+      | 'showMore'
+      | 'showLess'
     /** `report` only: the collection of the record being reported. */
     reportCollection?: string
+  }
+  /** The user pressed a link to someone's profile. */
+  'atmosphere:profile:press': AtmosphereMetricContext & {
+    profileDid: string
+    source: AtmosphereProfilePressSource
+  }
+  /** The user opened an actor group's items in the activity list. */
+  'atmosphere:activity:group:viewAll': AtmosphereMetricContext & {
+    /** How many items the list opens. */
+    subjectCount: number
+    /** The group's 0-based position in its list, as on its cards. */
+    position: number
+    /** The collection (record NSID) of the group's activity. */
+    activityCollection: string
+    /**
+     * - `sentence`: the count in the header sentence, e.g. "8 articles",
+     *   which opens every item in the group.
+     * - `moreRow`: the "N more articles", "N more publications" or "N more
+     *   galleries" row below the group's cards, which opens the rest.
+     */
+    source: 'sentence' | 'moreRow'
   }
   /**
    * An interstitial's slot in the Activity feed was seen, once per slot until
    * the feed is unmounted, with the same visibility rules and inactive-tab
    * handling as `atmosphere:content:impression`. It counts the slot, even
    * while it's still loading. An interstitial with nothing to show renders
-   * nothing, which never counts on native but may on web.
+   * nothing, which never counts on native but may on web. Its cards log
+   * their own impressions once they load.
    */
   'atmosphere:interstitial:seen': AtmosphereMetricContext & {
-    interstitial: AtmosphereInterstitial
+    /** `liveNow` sits above the feed and logs its own event instead. */
+    interstitial: AtmosphereFeedInterstitial
     /** 0-based, in the feed's rows. */
     position: number
   }
   /**
-   * The live now row above the Activity feed showed streams while the tab was
-   * in view, once per mount. It's at the top of the feed, so this assumes it
-   * was seen. Streams inside it don't log impressions.
+   * The live now interstitial above the Activity feed showed streams while
+   * the tab was in view, once per mount. It's at the top of the feed, so this
+   * assumes it was seen, unlike `atmosphere:interstitial:seen`, which counts
+   * slots in the feed. Streams inside it don't log impressions.
    */
-  'atmosphere:liveNow:seen': AtmosphereMetricContext & {
+  'atmosphere:interstitial:liveNow:seen': AtmosphereMetricContext & {
     /** Streams in the row when it was first shown. */
     streamCount: number
   }
   /**
-   * The user pressed the live now row's "Go live on Streamplace". Does not
-   * confirm Streamplace opened.
+   * The user pressed the featured apps interstitial's "See more", which
+   * switches to the Apps tab.
    */
-  'atmosphere:liveNow:goLivePressed': AtmosphereMetricContext
-  /** The user opened an activity group's full list via its content count. */
-  'atmosphere:activity:viewAll': AtmosphereMetricContext & {
-    subjectCount: number
-    collection: string
+  'atmosphere:interstitial:featuredApps:seeMore': AtmosphereMetricContext
+  /**
+   * An app card was seen, in the featured apps interstitial or the Apps tab.
+   * Each card counts once per list until it's unmounted, with the same
+   * visibility rules and inactive-tab handling as
+   * `atmosphere:content:impression`. In the Apps tab, that's once per
+   * category or For you section, so an app can count in several.
+   *
+   * Featured apps carousels over-count: once the carousel is seen and its
+   * apps have loaded, every card in it counts, including ones scrolled out of
+   * view.
+   */
+  'atmosphere:appCard:impression': AtmosphereAppMetricContext
+  /**
+   * The user opened an app card's details dialog, from the featured apps
+   * interstitial (`interstitial: 'featuredApps'`) or the Apps tab.
+   */
+  'atmosphere:appCard:detailsOpened': AtmosphereAppMetricContext
+  /**
+   * The user pressed an app's website link in its details dialog. Does not
+   * confirm it opened.
+   */
+  'atmosphere:appDialog:websitePressed': AtmosphereAppMetricContext
+  /** The user pressed an app's Bluesky profile link in its details dialog. */
+  'atmosphere:appDialog:profilePressed': AtmosphereAppMetricContext
+  /** The user picked another category in the Apps tab. */
+  'atmosphere:appsTab:categorySelected': AtmosphereMetricContext & {
+    /** Category key, e.g. `writing`, or `all` for the "For you" pill. */
+    category: string
+    previousCategory: string
+    /**
+     * Apps in the new category. For `all` that's the whole catalog, though
+     * For you only shows a few of them, in sections.
+     */
+    resultCount: number
   }
 
   'geo:debug': {}
@@ -2172,6 +2209,11 @@ export type Events = {
       | 'ended'
       | 'error'
       | 'unmounted'
+      | 'looped'
+      | 'muteChanged'
+      | 'fullscreenChanged'
+    /** 0 for the first time through the video, 1 for the second, etc. */
+    loop: number
   }
   /**
    * The user activated a third-party media player. Cross-origin players do
@@ -2199,6 +2241,28 @@ export type Events = {
     sourceDurationMs?: number
     sourceWidth?: number
     sourceHeight?: number
+  }
+  // The source was rejected after picked, before compression. Ends the funnel.
+  'video:upload:validationFailed': {
+    uploadId: string
+    engine: string
+    code: VideoValidationFailure
+  }
+  // This attempt retries an earlier one for the same video, so its picked
+  // is not a new selection. previousUploadId is absent when the earlier
+  // attempt failed before its source could be read.
+  'video:upload:retried': {
+    uploadId: string
+    engine: string
+    previousUploadId?: string
+  }
+  // The source could not be read before an uploadId exists: copying it to a
+  // readable location (Android restored drafts) or reading its metadata.
+  'video:upload:prepareFailed': {
+    step: 'copy' | 'metadata'
+    restored: boolean
+    sourceMimeType?: string
+    errorClass: string
   }
   'video:upload:compressStarted': {
     uploadId: string
@@ -2244,7 +2308,7 @@ export type Events = {
     uploadId: string
     engine: string
     errorClass: string
-    /** Truncated to 256 chars */
+    /** Paths and IDs redacted, then truncated to 256 chars */
     errorMessage: string
     elapsedMs: number
   }
@@ -2286,6 +2350,13 @@ export type Events = {
     errorClass: string
     elapsedMs: number
   }
+  // A caption upload failed. Captions upload separately from the video, so a
+  // caption retry reuses this uploadId.
+  'video:upload:captionsFailed': {
+    uploadId: string
+    engine: string
+    errorClass: string
+  }
   'video:upload:published': {
     uploadId: string
     engine: string
@@ -2298,6 +2369,7 @@ export type Events = {
     uploadId: string
     engine: string
     phase: 'compress' | 'upload' | 'processing'
+    reason: VideoAbandonReason
     jobId?: string
     elapsedInPhaseMs: number
   }

@@ -681,7 +681,7 @@ export const LoginForm = ({
                 onSubmitEditing={() => {
                   passwordRef.current?.focus()
                 }}
-                blurOnSubmit={false} // prevents flickering due to onSubmitEditing going to next field
+                submitBehavior="submit" // prevents flickering due to onSubmitEditing going to next field
                 editable={!isProcessing}
                 accessibilityHint={l`Enter the username or email address you used when you created your account`}
               />
@@ -729,7 +729,7 @@ export const LoginForm = ({
                 if (errorField) setErrorField('none')
               }}
               onSubmitEditing={() => void onPressNext()}
-              blurOnSubmit={false} // HACK: https://github.com/facebook/react-native/issues/21911#issuecomment-558343069 Keyboard blur behavior is now handled in onSubmitEditing
+              submitBehavior="submit" // HACK: https://github.com/facebook/react-native/issues/21911#issuecomment-558343069 Keyboard blur behavior is now handled in onSubmitEditing
               editable={!isProcessing}
               accessibilityHint={l`Enter your password`}
               onLayout={
@@ -744,6 +744,10 @@ export const LoginForm = ({
                       // inputs are rendered fixes the autofill. when a handle is
                       // prefilled we focus the password field directly so the
                       // user can go straight to typing it -sfn
+                      // the form also mustn't be mid-way through a fade-in when
+                      // this fires, or autofill skips the password field again,
+                      // so don't wrap the login screen in an entering opacity
+                      // animation
                       if (initialHandle) {
                         passwordRef.current?.focus()
                       } else {
@@ -825,7 +829,7 @@ export const LoginForm = ({
             autoFocus
             autoComplete="one-time-code"
             returnKeyType="done"
-            blurOnSubmit={false} // prevents flickering due to onSubmitEditing going to next field
+            submitBehavior="submit" // prevents flickering due to onSubmitEditing going to next field
             value={authFactorToken}
             onChangeText={text => {
               setAuthFactorToken(text)
@@ -872,7 +876,7 @@ export const LoginForm = ({
             </Admonition.Row>
           </Admonition.Outer>
         ) : (
-          error && (
+          !!error && (
             <Admonition.Admonition type="error">{error}</Admonition.Admonition>
           )
         ))}

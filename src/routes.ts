@@ -1,12 +1,12 @@
 import {Router} from '#/lib/routes/router'
-import {type FlatNavigatorParams} from './lib/routes/types'
+import {type FlatNavigatorParams, type RouteParams} from './lib/routes/types'
 
 type AllNavigatableRoutes = Omit<
   FlatNavigatorParams,
   'NotFound' | 'SharedPreferencesTester'
 >
 
-export const router = new Router<AllNavigatableRoutes>({
+const appRouter = new Router<AllNavigatableRoutes>({
   Home: ['/', '/download'],
   Search: '/search',
   Atmosphere: '/atmosphere',
@@ -48,6 +48,7 @@ export const router = new Router<AllNavigatableRoutes>({
   // debug
   Debug: '/sys/debug',
   DebugMod: '/sys/debug-mod',
+  DebugComposer: '/sys/debug-composer',
   Log: '/sys/log',
   // invite friends
   InviteScanner: '/invite/scan',
@@ -60,6 +61,7 @@ export const router = new Router<AllNavigatableRoutes>({
   AccessibilitySettings: '/settings/accessibility',
   AppearanceSettings: '/settings/appearance',
   BetaFeaturesSettings: '/settings/beta-features',
+  InternalSettings: '/settings/internal',
   SavedFeeds: '/settings/saved-feeds',
   AccountSettings: '/settings/account',
   VerusServicesSettings: '/settings/verus-services',
@@ -81,7 +83,7 @@ export const router = new Router<AllNavigatableRoutes>({
   CopyrightPolicy: '/support/copyright',
   // hashtags
   Hashtag: '/hashtag/:tag',
-  Topic: '/topic/:topic',
+  TopicFeed: ['/topic', '/topics', '/topic/:legacyTopic'],
   // DMs
   Messages: '/messages',
   MessagesSettings: '/messages/settings',
@@ -99,3 +101,24 @@ export const router = new Router<AllNavigatableRoutes>({
   Bookmarks: '/saved',
   FindContactsFlow: '/find-contacts',
 })
+
+export const router = {
+  matchName: appRouter.matchName.bind(appRouter),
+  matchPath(path: string): [string, RouteParams] {
+    const [name, params] = appRouter.matchPath(path)
+    if (name !== 'TopicFeed') return [name, params]
+
+    // The router decodes query parameters, but leaves path segments encoded.
+    const {legacyTopic, topic, ...topicParams} = params
+    if (legacyTopic !== undefined) {
+      try {
+        topicParams.value = decodeURIComponent(legacyTopic)
+      } catch {
+        return ['NotFound', {}]
+      }
+    } else if (topic !== undefined && topicParams.value === undefined) {
+      topicParams.value = topic
+    }
+    return [name, topicParams]
+  },
+}

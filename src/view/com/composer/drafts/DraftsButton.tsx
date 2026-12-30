@@ -14,9 +14,10 @@ export function DraftsButton({
   onDiscard,
   isEmpty,
   isDirty,
-  isEditingDraft,
+  draftId,
   isSaving,
   canSaveDraft,
+  hasPoll,
   textLength,
 }: {
   onSelectDraft: (draft: DraftSummary) => void
@@ -24,15 +25,19 @@ export function DraftsButton({
   onDiscard: () => void
   isEmpty: boolean
   isDirty: boolean
-  isEditingDraft: boolean
+  /** ID of the draft open in the composer, if any. */
+  draftId?: string
   isSaving: boolean
   canSaveDraft: boolean
+  /** Drafts don't store polls, so saving one drops the poll. */
+  hasPoll: boolean
   textLength: number
 }) {
   const {t: l} = useLingui()
   const ax = useAnalytics()
   const draftsDialogControl = Dialog.useDialogControl()
   const savePromptControl = Prompt.usePromptControl()
+  const isEditingDraft = !!draftId
 
   const handlePress = () => {
     if (isEmpty || !isDirty) {
@@ -80,6 +85,7 @@ export function DraftsButton({
       <DraftsListDialog
         control={draftsDialogControl}
         onSelectDraft={onSelectDraft}
+        openDraftId={draftId}
       />
       <Prompt.Outer control={savePromptControl}>
         <Prompt.Content>
@@ -113,6 +119,12 @@ export function DraftsButton({
               You can only save drafts up to 1000 characters. Would you like to
               discard this post before viewing your drafts?
             </Trans>
+          )}
+          {canSaveDraft && hasPoll && (
+            <>
+              {' '}
+              <Trans>Polls aren’t saved in drafts.</Trans>
+            </>
           )}
         </Prompt.DescriptionText>
         <Prompt.Actions>

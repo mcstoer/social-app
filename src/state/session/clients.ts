@@ -1,5 +1,4 @@
 import {type Agent, type Client} from '@atproto/lex'
-import {type PasswordSession} from '@atproto/lex-password-session'
 
 import {
   BLUESKY_PROXY_HEADER,
@@ -26,11 +25,19 @@ import {networkAwareFetch} from './network'
  *
  * No `fetch` option: a client built over a session uses that session's own
  * fetch, which is `networkAwareFetch` wrapped in the disposal kill switch.
+ *
+ * Responses skip schema validation. The appview decides what is valid, and one
+ * field the client disagrees with (e.g. grapheme counts in a bio) would
+ * otherwise fail the whole response. Because of that, calls to any other
+ * service belong on {@link buildFirstPartyProxyClient} or
+ * {@link buildThirdPartyProxyClient}, not on this client with a per-call
+ * `service`.
  */
 export function buildAppviewClient(agent: Agent): Client {
   return createLexClient(agent, {
     service: BLUESKY_PROXY_HEADER.get(),
     includeDeviceSessionHeaders: true,
+    validateResponse: false,
   })
 }
 
@@ -66,42 +73,33 @@ export function buildChatClient(agent: Agent): Client {
   return createLexClient(agent, {
     service: CHAT_PROXY_SERVICE,
     includeDeviceSessionHeaders: true,
+    validateResponse: false,
   })
 }
 
 /**
- * Wrap a session so requests resolve against a known PDS while auth and refresh
- * stay with the session.
+ * Build the signed-in client for calls the PDS proxies to Bluesky services
+ * other than the appview and chat, such as the moderation service and our own
+ * feed generators. Each call names its target with a per-call `service`.
  *
- * This exists for the pre-didDoc window. `PasswordSession` resolves each request
- * against `extractPdsUrl(didDoc) ?? service`, so before a refresh has delivered
- * a didDoc it falls back to the login service - which for an entryway account
- * (`service: bsky.social`, PDS elsewhere) is the wrong host. The synchronous
- * resume fast path makes no network request at all, so that window covers every
- * request of a cold start until something triggers a refresh.
- *
- * Absolutizing here is enough because `PasswordSession.fetchHandler` builds its
- * URL with `new URL(path, base)`, which ignores the base for an already-absolute
- * input. So an absolute URL passes through untouched, and the session's own
- * didDoc routing still wins for any client built directly over it.
- *
- * The tradeoff is that this pins the STORED url for the bundle's lifetime, where
- * the session would prefer a didDoc endpoint that arrived later. That is
- * acceptable because the two only disagree if the account's PDS moved, and the
- * next cold start persists (and therefore pins) the new endpoint.
+ * The PDS forwards every `x-atproto-*` request header to the proxied service,
+ * so this client carries the device and session IDs and
+ * {@link buildThirdPartyProxyClient} does not. Responses are still validated.
  */
-export function routeSessionToPds(
-  session: PasswordSession,
-  pdsUrl: string,
-): Agent {
-  return {
-    get did() {
-      return session.did
-    },
-    fetchHandler(path, init) {
-      return session.fetchHandler(new URL(path, pdsUrl).href, init)
-    },
-  }
+export function buildFirstPartyProxyClient(agent: Agent): Client {
+  return createLexClient(agent, {includeDeviceSessionHeaders: true})
+}
+
+/**
+ * Build the signed-in client for calls the PDS proxies to services anyone can
+ * run: labelers picked by DID and third-party feed generators. Each call names
+ * its target with a per-call `service`.
+ *
+ * No device or session IDs and no moderation authorities, since the PDS would
+ * forward them to the third party. Responses are still validated.
+ */
+export function buildThirdPartyProxyClient(agent: Agent): Client {
+  return createLexClient(agent, {appLabelers: null})
 }
 
 /** Thrown when a write/auth-only client is used with no active session. */
@@ -157,6 +155,6 @@ export function getPublicAppviewClient(): Client {
       service: PUBLIC_BSKY_SERVICE,
       fetch: networkAwareFetch,
     },
-    {includeDeviceSessionHeaders: true},
+    {includeDeviceSessionHeaders: true, validateResponse: false},
   ))
 }

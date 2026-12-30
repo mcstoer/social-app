@@ -6,17 +6,17 @@ import {
 } from '@atproto/lex-password-session'
 
 import {PUBLIC_BSKY_SERVICE} from '#/lib/constants'
-import {canParseUrl} from '#/lib/strings/url-helpers'
 import {logger} from '#/logger'
 import {prefetchAgeAssuranceServerData} from '#/ageAssurance/data'
 import {features} from '#/analytics'
 import {
   buildAppviewClient,
   buildChatClient,
+  buildFirstPartyProxyClient,
   buildPdsClient,
+  buildThirdPartyProxyClient,
   getPublicAppviewClient,
   getUnauthenticatedThrowingClient,
-  routeSessionToPds,
 } from './clients'
 import {createSessionDiagnostics, reportSessionFailure} from './diagnostics'
 import {addSessionErrorLog} from './logging'
@@ -27,6 +27,7 @@ import {
 import {networkAwareFetch} from './network'
 import {
   isSessionExpired,
+  routeSessionDataToPds,
   sessionAccountToSessionData,
   sessionDataToSessionAccount,
 } from './session-data'
@@ -54,12 +55,14 @@ function deriveServiceUrl(session: PasswordSession | null): URL {
   )
 }
 
-/** The three clients over one `PasswordSession`, the bundle's sole auth core. */
+/** The clients over one `PasswordSession`, the bundle's sole auth core. */
 export type SessionBundle = {
   session: PasswordSession
   appviewClient: Client
   pdsClient: Client
   chatClient: Client
+  firstPartyProxyClient: Client
+  thirdPartyProxyClient: Client
   readonly service: URL
 }
 
@@ -84,34 +87,15 @@ export function registerBundleKillSwitch(
   bundleKillSwitches.set(bundle, kill)
 }
 
-/**
- * Build the three clients over a session.
- *
- * `storedPdsUrl` pins PDS routing for requests made before a refresh has
- * delivered a didDoc - see {@link routeSessionToPds}, which explains why the
- * session's own routing is not sufficient in that window. With no stored url
- * there is nothing better to pin to, so the clients go straight over the
- * session and it resolves them against its own service.
- */
-export function buildBundle(
-  session: PasswordSession,
-  storedPdsUrl?: string,
-): SessionBundle {
-  /*
-   * The stored url is persisted data and may be malformed (legacy writes,
-   * corruption). `routeSessionToPds` feeds it to `new URL()` on every request,
-   * so an invalid value would throw from every client call; discard it here
-   * and let the session route against its own service instead.
-   */
-  const agent =
-    storedPdsUrl && canParseUrl(storedPdsUrl)
-      ? routeSessionToPds(session, storedPdsUrl)
-      : session
+/** Build the clients over a session. */
+export function buildBundle(session: PasswordSession): SessionBundle {
   return {
     session,
-    appviewClient: buildAppviewClient(agent),
-    pdsClient: buildPdsClient(agent),
-    chatClient: buildChatClient(agent),
+    appviewClient: buildAppviewClient(session),
+    pdsClient: buildPdsClient(session),
+    chatClient: buildChatClient(session),
+    firstPartyProxyClient: buildFirstPartyProxyClient(session),
+    thirdPartyProxyClient: buildThirdPartyProxyClient(session),
     get service() {
       return deriveServiceUrl(session)
     },
@@ -180,6 +164,14 @@ export function makeSessionHooks({
       return diagnostics.fetch(input, init)
     },
     onUpdated(data) {
+      /*
+       * A refresh replaces the session data outright, and the server leaves out
+       * `didDoc` when it fails to resolve one. Without a didDoc the session
+       * would route to its login service, and the entryway rejects calls proxied
+       * to chat, moderation and feed generators. PasswordSession commits this
+       * same object once the hook returns, so filling it in here is enough.
+       */
+      data.didDoc ??= this.session.didDoc
       dispatch('update', data)
     },
     onDeleted(data) {
@@ -212,6 +204,8 @@ export type PublicSessionBundle = {
   appviewClient: Client
   pdsClient: Client
   chatClient: Client
+  firstPartyProxyClient: Client
+  thirdPartyProxyClient: Client
   readonly service: URL
 }
 
@@ -236,6 +230,8 @@ export function createPublicSessionBundle(): PublicSessionBundle {
     appviewClient: getPublicAppviewClient(),
     pdsClient: getUnauthenticatedThrowingClient(),
     chatClient: getUnauthenticatedThrowingClient(),
+    firstPartyProxyClient: getUnauthenticatedThrowingClient(),
+    thirdPartyProxyClient: getUnauthenticatedThrowingClient(),
     service: new URL(PUBLIC_BSKY_SERVICE),
   }
 }
@@ -299,7 +295,10 @@ export async function createSessionBundleAndResume(
   })
 
   let session: PasswordSession
-  const sessionData = sessionAccountToSessionData(storedAccount)
+  const sessionData = routeSessionDataToPds(
+    sessionAccountToSessionData(storedAccount),
+    storedAccount.pdsUrl,
+  )
   if (isSessionExpired(storedAccount)) {
     /*
      * The arm latch swallows resume's initial onUpdated event.
@@ -318,7 +317,7 @@ export async function createSessionBundleAndResume(
     session = new PasswordSession(sessionData, hooks)
   }
 
-  bundle = buildBundle(session, storedAccount.pdsUrl)
+  bundle = buildBundle(session)
   registerBundleKillSwitch(bundle, hooks.kill)
   // The returned account is captured again after asynchronous preparation.
   const earlyAccount =
@@ -427,10 +426,13 @@ export function createSessionBundleFromStoredAccount(
     getDid: () => storedAccount.did,
   })
   const session = new PasswordSession(
-    sessionAccountToSessionData(storedAccount),
+    routeSessionDataToPds(
+      sessionAccountToSessionData(storedAccount),
+      storedAccount.pdsUrl,
+    ),
     hooks,
   )
-  bundle = buildBundle(session, storedAccount.pdsUrl)
+  bundle = buildBundle(session)
   registerBundleKillSwitch(bundle, hooks.kill)
   configureModerationForAccount(bundle, storedAccount)
 

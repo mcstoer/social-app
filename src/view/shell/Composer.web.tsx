@@ -1,3 +1,4 @@
+import {Suspense} from 'react'
 import {StyleSheet, View} from 'react-native'
 import * as DismissableLayer from '@radix-ui/react-dismissable-layer'
 import * as FocusGuards from '@radix-ui/react-focus-guards'
@@ -8,13 +9,22 @@ import {useA11y} from '#/state/a11y'
 import {type ComposerOpts, useComposerState} from '#/state/shell/composer'
 import {ComposePost, useComposerCancelRef} from '#/view/com/composer/Composer'
 import {atoms as a, flatten, useBreakpoints, useTheme} from '#/alf'
+import {
+  CompatComposePost,
+  CompatComposerFallback,
+  usePreloadCompatComposer,
+} from '#/features/composer/compat-ui/lazy'
 import {EditPostComposer} from '#/features/editPost/EditPostComposer'
+import {useCompatComposerEnabled} from '#/storage/hooks/compat-composer'
 
 const BOTTOM_BAR_HEIGHT = 61
+const TOP_MARGIN = 50
 
 export function Composer() {
   const state = useComposerState()
   const isActive = !!state
+  const [compatComposerEnabled] = useCompatComposerEnabled()
+  usePreloadCompatComposer(compatComposerEnabled)
 
   if (!isActive) {
     return null
@@ -30,6 +40,10 @@ export function Composer() {
 
 function Inner({state}: {state: ComposerOpts}) {
   const ref = useComposerCancelRef()
+  const [compatComposerEnabled] = useCompatComposerEnabled()
+  const NewPostComposer = compatComposerEnabled
+    ? CompatComposePost
+    : ComposePost
   const t = useTheme()
   const {gtMobile} = useBreakpoints()
   const {reduceMotionEnabled} = useA11y()
@@ -44,6 +58,7 @@ function Inner({state}: {state: ComposerOpts}) {
         style={flatten([
           {position: 'fixed'},
           a.inset_0,
+          a.z_10,
           {backgroundColor: '#000c'},
           a.flex,
           a.flex_col,
@@ -68,18 +83,21 @@ function Inner({state}: {state: ComposerOpts}) {
           {state.editPost ? (
             <EditPostComposer cancelRef={ref} post={state.editPost} />
           ) : (
-            <ComposePost
-              cancelRef={ref}
-              replyTo={state.replyTo}
-              quote={state.quote}
-              quoteUri={state.quoteUri}
-              onPost={state.onPost}
-              onPostSuccess={state.onPostSuccess}
-              mention={state.mention}
-              text={state.text}
-              imageUris={state.imageUris}
-              openGallery={state.openGallery}
-            />
+            <Suspense fallback={<CompatComposerFallback />}>
+              <NewPostComposer
+                cancelRef={ref}
+                replyTo={state.replyTo}
+                quote={state.quote}
+                quoteUri={state.quoteUri}
+                onPost={state.onPost}
+                onPostSuccess={state.onPostSuccess}
+                mention={state.mention}
+                text={state.text}
+                topic={state.topic}
+                imageUris={state.imageUris}
+                openGallery={state.openGallery}
+              />
+            </Suspense>
           )}
         </View>
       </DismissableLayer.DismissableLayer>
@@ -89,7 +107,7 @@ function Inner({state}: {state: ComposerOpts}) {
 
 const styles = StyleSheet.create({
   container: {
-    marginTop: 50,
+    marginTop: TOP_MARGIN,
     maxWidth: 600,
     width: '100%',
     paddingVertical: 0,
@@ -102,6 +120,6 @@ const styles = StyleSheet.create({
   containerMobile: {
     borderRadius: 0,
     marginBottom: BOTTOM_BAR_HEIGHT,
-    maxHeight: `calc(100% - ${BOTTOM_BAR_HEIGHT}px)`,
+    maxHeight: `calc(100% - ${TOP_MARGIN + BOTTOM_BAR_HEIGHT}px)`,
   },
 })

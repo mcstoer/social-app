@@ -18,7 +18,7 @@ import {
   type IconSet,
   type NanoGlyphName,
 } from '#/components/icons/glyphMaps'
-import {type IconWithSvgMeta} from '#/components/icons/TEMPLATE'
+import {type IconComponent} from '#/components/icons/TEMPLATE'
 import {IS_INTERNAL} from '#/env'
 /*
  * Each set is typed by its own glyph names, so widen the components to accept
@@ -101,6 +101,15 @@ const useIsFontMissing = IS_INTERNAL
   ? useIsFontMissingInternal
   : useIsFontMissingProduction
 
+/**
+ * Sentry's babel plugin (`annotateReactComponents` in `metro.config.ts`) adds
+ * these to most JSX elements, icons included. Sentry reads them off the
+ * element's props, so the glyph can drop them rather than fall back to SVG.
+ */
+function isSentryAnnotation(prop: string) {
+  return prop.startsWith('data-sentry-') || prop.startsWith('dataSentry')
+}
+
 const reportedFallbacks = new Set<string>()
 
 /**
@@ -126,12 +135,12 @@ function warnFallback(name: string, prop: string) {
  * The glyph covers the props icons are used with in practice. Anything it
  * cannot reproduce - a `gradient`, a `ref` (which must point at the `Svg`), a
  * `height` that differs from the width, or any other SVG prop - renders the
- * SVG icon instead, so the prop contract and the `svgPaths` metadata read by
- * `@bsky.app/peek-menu` stay exactly those of the SVG icon. In development
- * and TestFlight, so does every icon of a font that the binary lacks.
+ * SVG icon instead, so the prop contract stays exactly that of the SVG icon.
+ * In development and TestFlight, so does every icon of a font that the binary
+ * lacks.
  */
 export function withNanoGlyph(
-  SvgIcon: IconWithSvgMeta,
+  SvgIcon: IconComponent,
   {
     glyph: name,
     layered,
@@ -144,7 +153,7 @@ export function withNanoGlyph(
      */
     layered: boolean
   },
-): IconWithSvgMeta {
+): IconComponent {
   if (!name) return SvgIcon
 
   const iconSet = (Object.keys(glyphMaps) as IconSet[]).find(
@@ -167,8 +176,8 @@ export function withNanoGlyph(
       testID,
       gradient,
       /*
-       * Only the SVG needs this, on web. The glyph is always hidden from
-       * screen readers, see its accessibilityLabel below.
+       * Only the SVG needs this, on web. nano-icons (1.1.0+) hides an
+       * unlabelled glyph from screen readers by default.
        */
       'aria-hidden': _ariaHidden,
       ...rest
@@ -189,7 +198,9 @@ export function withNanoGlyph(
         : height !== undefined && Number(height) !== resolvedSize
           ? 'height'
           : Object.keys(rest).find(
-              key => rest[key as keyof typeof rest] !== undefined,
+              key =>
+                rest[key as keyof typeof rest] !== undefined &&
+                !isSentryAnnotation(key),
             )
     if (unsupported) {
       if (__DEV__) warnFallback(name, unsupported)
@@ -208,12 +219,10 @@ export function withNanoGlyph(
 
     return (
       /*
-       * The a11y rule wants an accessibilityHint alongside accessibilityLabel,
-       * but a hint would be exactly wrong here: the label is empty precisely
-       * to remove this glyph from the accessibility tree, and a hint would
-       * put content back into it. See the accessibilityLabel comment below.
+       * With no accessibilityLabel, nano-icons (1.1.0+) hides the glyph from
+       * screen readers, like the SVG icons. These sit inside buttons that
+       * carry their own label.
        */
-      // oxlint-disable-next-line react-native-a11y/has-accessibility-hint
       <NanoIconSet
         name={name}
         size={resolvedSize}
@@ -241,28 +250,15 @@ export function withNanoGlyph(
          * system font setting, so opt out to keep layout identical.
          */
         allowFontScaling={false}
-        /*
-         * Also matches the SVG icons: these sit inside buttons that carry
-         * their own label, so the glyph itself must stay invisible to screen
-         * readers.
-         *
-         * The empty label is load-bearing. Nano Icons falls back to
-         * `accessibilityLabel ?? name`, so without it every glyph is
-         * announced by its icon name on top of the button's own label
-         * ("Reply, button" then "reply, image"). `importantForAccessibility`
-         * alone does not suppress it - the native view still exposes a
-         * contentDescription.
-         */
-        accessibilityLabel=""
-        accessible={false}
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
       />
     )
-  }) as IconWithSvgMeta
+  }) as IconComponent
 
-  Icon.svgPaths = SvgIcon.svgPaths
-  Icon.svgViewBox = SvgIcon.svgViewBox
-  Icon.svgStrokeWidth = SvgIcon.svgStrokeWidth
+  /*
+   * The symbol sets in `app.config.js` are built from the same SVGs, so a
+   * glyph's name is also its native symbol's, e.g. for `InlineMenu` and
+   * `PeekMenu`.
+   */
+  Icon.glyph = name
   return Icon
 }

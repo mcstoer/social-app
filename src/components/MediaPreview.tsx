@@ -1,15 +1,11 @@
 import {type StyleProp, StyleSheet, View, type ViewStyle} from 'react-native'
+import {type SharedRefType} from 'expo'
 import {Image} from 'expo-image'
-import {Trans, useLingui} from '@lingui/react/macro'
+import {Trans} from '@lingui/react/macro'
 
-import {shareImageModal} from '#/lib/media/manip'
-import {useSaveImageToMediaLibrary} from '#/lib/media/save-image'
 import {isGifEmbed} from '#/lib/strings/embed-player'
-import {atoms as a, tokens, useTheme} from '#/alf'
-import {ArrowShareRight_Stroke2_Corner2_Rounded as ShareIcon} from '#/components/icons/ArrowShareRight'
-import {Download_Stroke2_Corner0_Rounded as DownloadIcon} from '#/components/icons/Download'
+import {atoms as a, useTheme} from '#/alf'
 import {MediaInsetBorder} from '#/components/MediaInsetBorder'
-import * as PeekMenu from '#/components/PeekMenu'
 import {Text} from '#/components/Typography'
 import {PlayButtonIcon} from '#/components/video/PlayButtonIcon'
 import {app} from '#/lexicons'
@@ -21,11 +17,9 @@ import * as bsky from '#/types/bsky'
 export function Embed({
   embed,
   style,
-  peekable = false,
 }: {
   embed: app.bsky.feed.defs.PostView['embed']
   style?: StyleProp<ViewStyle>
-  peekable?: boolean
 }) {
   const e = bsky.post.parseEmbed(embed)
 
@@ -34,17 +28,13 @@ export function Embed({
   if (e.type === 'images') {
     return (
       <Outer style={style}>
-        {e.view.images.map(image =>
-          peekable ? (
-            <PeekableImageItem key={image.thumb} image={image} />
-          ) : (
-            <ImageItem
-              key={image.thumb}
-              thumbnail={image.thumb}
-              alt={image.alt}
-            />
-          ),
-        )}
+        {e.view.images.map(image => (
+          <ImageItem
+            key={image.thumb}
+            thumbnail={image.thumb}
+            alt={image.alt}
+          />
+        ))}
       </Outer>
     )
   } else if (e.type === 'gallery') {
@@ -56,23 +46,13 @@ export function Embed({
     for (const item of e.view.items) {
       if (tiles.length >= 4) break
       if (!bsky.isType(app.bsky.embed.gallery.viewImage, item)) continue
-      if (peekable) {
-        const image: app.bsky.embed.images.ViewImage = {
-          thumb: item.thumbnail,
-          fullsize: item.fullsize,
-          alt: item.alt,
-          aspectRatio: item.aspectRatio,
-        }
-        tiles.push(<PeekableImageItem key={item.thumbnail} image={image} />)
-      } else {
-        tiles.push(
-          <ImageItem
-            key={item.thumbnail}
-            thumbnail={item.thumbnail}
-            alt={item.alt}
-          />,
-        )
-      }
+      tiles.push(
+        <ImageItem
+          key={item.thumbnail}
+          thumbnail={item.thumbnail}
+          alt={item.alt}
+        />,
+      )
     }
     return <Outer style={style}>{tiles}</Outer>
   } else if (e.type === 'link') {
@@ -135,7 +115,7 @@ export function ImageItem({
   children,
   maxWidth = 100,
 }: {
-  thumbnail?: string
+  thumbnail?: string | SharedRefType<'image'>
   alt?: string
   children?: React.ReactNode
   maxWidth?: number
@@ -162,8 +142,8 @@ export function ImageItem({
   return (
     <View style={[a.flex_grow, a.relative, a.aspect_square, {maxWidth}]}>
       <Image
-        key={thumbnail}
-        source={{uri: thumbnail}}
+        key={typeof thumbnail === 'string' ? thumbnail : undefined}
+        source={typeof thumbnail === 'string' ? {uri: thumbnail} : thumbnail}
         alt={alt}
         style={[a.flex_1, a.rounded_xs, t.atoms.bg_contrast_25]}
         contentFit="cover"
@@ -196,7 +176,7 @@ export function VideoItem({
   thumbnail,
   alt,
 }: {
-  thumbnail?: string
+  thumbnail?: string | SharedRefType<'image'>
   alt?: string
 }) {
   return (
@@ -205,45 +185,6 @@ export function VideoItem({
         <PlayButtonIcon size={24} />
       </View>
     </ImageItem>
-  )
-}
-
-function PeekableImageItem({image}: {image: app.bsky.embed.images.ViewImage}) {
-  const {t: l} = useLingui()
-  const saveImage = useSaveImageToMediaLibrary()
-
-  const aspect =
-    image.aspectRatio && image.aspectRatio.height > 0
-      ? image.aspectRatio.width / image.aspectRatio.height
-      : undefined
-
-  return (
-    <PeekMenu.Root style={[a.flex_1, {maxWidth: 100}]}>
-      <PeekMenu.Trigger
-        preview={{
-          type: 'image',
-          uri: image.fullsize,
-          thumbUri: image.thumb,
-          aspectRatio: aspect && aspect > 0 ? aspect : 1,
-        }}
-        borderRadius={tokens.borderRadius.xs}>
-        <ImageItem thumbnail={image.thumb} alt={image.alt} />
-      </PeekMenu.Trigger>
-      <PeekMenu.Menu>
-        <PeekMenu.MenuItem
-          id="save"
-          onSelect={() => void saveImage(image.fullsize)}>
-          <PeekMenu.MenuItemIcon icon={DownloadIcon} />
-          <PeekMenu.MenuItemText>{l`Save image`}</PeekMenu.MenuItemText>
-        </PeekMenu.MenuItem>
-        <PeekMenu.MenuItem
-          id="share"
-          onSelect={() => void shareImageModal({uri: image.fullsize})}>
-          <PeekMenu.MenuItemIcon icon={ShareIcon} />
-          <PeekMenu.MenuItemText>{l`Share`}</PeekMenu.MenuItemText>
-        </PeekMenu.MenuItem>
-      </PeekMenu.Menu>
-    </PeekMenu.Root>
   )
 }
 

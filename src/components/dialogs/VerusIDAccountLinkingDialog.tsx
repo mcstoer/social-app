@@ -165,6 +165,7 @@ function Inner({showSettingsMessage}: {showSettingsMessage?: boolean}) {
           }),
           threadgate: [{type: 'nobody'}],
         },
+        includeTopics: false,
         appviewClient,
         chatClient,
         pdsClient,

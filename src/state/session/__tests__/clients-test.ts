@@ -24,12 +24,16 @@ import {configureGlobalAppLabelers} from '../additional-moderation-authorities'
 import {
   buildAppviewClient,
   buildChatClient,
+  buildFirstPartyProxyClient,
   buildPdsClient,
+  buildThirdPartyProxyClient,
   getUnauthenticatedThrowingClient,
   NotAuthenticatedError,
-  routeSessionToPds,
 } from '../clients'
-import {sessionAccountToSessionData} from '../session-data'
+import {
+  routeSessionDataToPds,
+  sessionAccountToSessionData,
+} from '../session-data'
 import {
   asFetch,
   DID,
@@ -49,6 +53,14 @@ const PROFILE_BODY = {
   did: DID,
   handle: HANDLE,
 }
+
+/** A profile the appview accepted but whose bio is over the lexicon limit. */
+const INVALID_PROFILE_BODY = {
+  ...PROFILE_BODY,
+  description: 'a'.repeat(257),
+}
+
+const MOD_SERVICE = 'did:plc:mod#atproto_labeler'
 
 /** A mock fetch that answers `getProfile` and records every request. */
 function makeProfileFetch(): MockFetch {
@@ -114,6 +126,17 @@ describe('buildAppviewClient', () => {
     expect(
       headersFor(fetchMock, 'app.bsky.actor.getProfile').get('atproto-proxy'),
     ).toBe(BLUESKY_PROXY_HEADER.get())
+  })
+
+  it('accepts a response that fails schema validation', async () => {
+    const invalidFetch = makeMockFetch({
+      'app.bsky.actor.getProfile': () => json(INVALID_PROFILE_BODY),
+    })
+    const client = buildAppviewClient(makeSession(invalidFetch))
+
+    const body = await client.call(app.bsky.actor.getProfile, {actor: HANDLE})
+
+    expect(body.description).toBe(INVALID_PROFILE_BODY.description)
   })
 
   it('emits the device and session headers', async () => {
@@ -254,7 +277,6 @@ describe('buildChatClient', () => {
   })
 
   it('emits the chat proxy header exactly once, with the session token', async () => {
-    /* the stub body fails listConvos output validation; headers are recorded pre-parse */
     await buildChatClient(makeSession(fetchMock))
       .call(chat.bsky.convo.listConvos, {})
       .catch(() => {})
@@ -302,23 +324,115 @@ describe('buildChatClient', () => {
   })
 })
 
-describe('routeSessionToPds', () => {
+describe('buildFirstPartyProxyClient', () => {
+  let fetchMock: MockFetch
+
+  beforeEach(() => {
+    fetchMock = makeProfileFetch()
+    configureGlobalAppLabelers([])
+  })
+
+  it('emits the per-call proxy header with the device and session headers', async () => {
+    await buildFirstPartyProxyClient(makeSession(fetchMock)).call(
+      app.bsky.actor.getProfile,
+      {actor: HANDLE},
+      {service: MOD_SERVICE},
+    )
+
+    const headers = headersFor(fetchMock, 'app.bsky.actor.getProfile')
+    expect(headers.get('atproto-proxy')).toBe(MOD_SERVICE)
+    expect(headers.get('authorization')).toBe('Bearer access-jwt')
+    expect(headers.get('x-atproto-device-id')).toBe('device-123')
+    expect(headers.get('x-atproto-session-id')).toBe('session-456')
+  })
+
+  it('rejects a response that fails schema validation', async () => {
+    const invalidFetch = makeMockFetch({
+      'app.bsky.actor.getProfile': () => json(INVALID_PROFILE_BODY),
+    })
+
+    await expect(
+      buildFirstPartyProxyClient(makeSession(invalidFetch)).call(
+        app.bsky.actor.getProfile,
+        {actor: HANDLE},
+        {service: MOD_SERVICE},
+      ),
+    ).rejects.toThrow()
+  })
+})
+
+describe('buildThirdPartyProxyClient', () => {
+  let fetchMock: MockFetch
+
+  beforeEach(() => {
+    fetchMock = makeProfileFetch()
+    configureGlobalAppLabelers([])
+  })
+
+  it('emits the per-call proxy header but no device, session or labeler headers', async () => {
+    configureGlobalAppLabelers(['did:plc:global-labeler'])
+
+    await buildThirdPartyProxyClient(makeSession(fetchMock)).call(
+      app.bsky.actor.getProfile,
+      {actor: HANDLE},
+      {service: MOD_SERVICE},
+    )
+
+    const headers = headersFor(fetchMock, 'app.bsky.actor.getProfile')
+    expect(headers.get('atproto-proxy')).toBe(MOD_SERVICE)
+    expect(headers.get('authorization')).toBe('Bearer access-jwt')
+    expect(headers.get('x-atproto-device-id')).toBeNull()
+    expect(headers.get('x-atproto-session-id')).toBeNull()
+    expect(headers.get('atproto-accept-labelers')).toBeNull()
+  })
+
+  it('rejects a response that fails schema validation', async () => {
+    const invalidFetch = makeMockFetch({
+      'app.bsky.actor.getProfile': () => json(INVALID_PROFILE_BODY),
+    })
+
+    await expect(
+      buildThirdPartyProxyClient(makeSession(invalidFetch)).call(
+        app.bsky.actor.getProfile,
+        {actor: HANDLE},
+        {service: MOD_SERVICE},
+      ),
+    ).rejects.toThrow()
+  })
+})
+
+describe('routeSessionDataToPds', () => {
   let fetchMock: MockFetch
 
   beforeEach(() => {
     fetchMock = makeProfileFetch()
   })
 
-  it('sends a request to the pinned host rather than the login service', async () => {
+  function makeRoutedSession(
+    pdsUrl: string | undefined,
+    didDocPdsUrl?: string,
+  ) {
+    return new PasswordSession(
+      routeSessionDataToPds(
+        {
+          ...sessionAccountToSessionData(makeAccount()),
+          ...(didDocPdsUrl ? {didDoc: makeDidDoc(didDocPdsUrl)} : {}),
+        },
+        pdsUrl,
+      ),
+      {fetch: asFetch(fetchMock)},
+    )
+  }
+
+  it('sends a request to the stored PDS rather than the login service', async () => {
     /*
-     * The entryway case, and the reason this shim exists: an account whose
-     * service is `bsky.social` but whose PDS is elsewhere, with no didDoc yet
-     * (the synchronous resume fast path, i.e. the common cold start). Without
-     * the shim the session would resolve against its service and every request
-     * of that cold start would go to the entryway.
+     * The entryway case: an account whose service is `bsky.social` but whose
+     * PDS is elsewhere, with no didDoc yet (the synchronous resume fast path,
+     * i.e. the common cold start). Without the seeded didDoc the session would
+     * resolve against its service and every request of that cold start would go
+     * to the entryway.
      */
-    const session = makeSession(fetchMock)
-    const client = buildPdsClient(routeSessionToPds(session, PDS_HOST))
+    const client = buildPdsClient(makeRoutedSession(PDS_HOST))
 
     await client.call(com.atproto.server.getSession, {})
 
@@ -327,9 +441,8 @@ describe('routeSessionToPds', () => {
     ])
   })
 
-  it('keeps the session auth lifecycle on the pinned host', async () => {
-    const session = makeSession(fetchMock)
-    const client = buildPdsClient(routeSessionToPds(session, PDS_HOST))
+  it('keeps the session credentials on requests to the stored PDS', async () => {
+    const client = buildPdsClient(makeRoutedSession(PDS_HOST))
 
     await client.call(com.atproto.server.getSession, {})
 
@@ -340,36 +453,27 @@ describe('routeSessionToPds', () => {
     ).toBe('Bearer access-jwt')
   })
 
-  it('passes through the session did', () => {
-    const session = makeSession(fetchMock)
-    expect(routeSessionToPds(session, PDS_HOST).did).toBe(DID)
+  it('keeps proxying appview and chat calls through the stored PDS', async () => {
+    const session = makeRoutedSession(PDS_HOST)
+
+    await buildAppviewClient(session).call(app.bsky.actor.getProfile, {
+      actor: HANDLE,
+    })
+    await buildChatClient(session)
+      .call(chat.bsky.convo.listConvos, {})
+      .catch(() => {})
+
+    expect(urlsOf(fetchMock).every(url => url.startsWith(PDS_HOST))).toBe(true)
+    expect(
+      headersFor(fetchMock, 'app.bsky.actor.getProfile').get('atproto-proxy'),
+    ).toBe(BLUESKY_PROXY_HEADER.get())
+    expect(
+      headersFor(fetchMock, 'chat.bsky.convo.listConvos').get('atproto-proxy'),
+    ).toBe(CHAT_PROXY_SERVICE)
   })
 
-  it('pins the stored host even when the session carries a different didDoc endpoint', async () => {
-    /*
-     * The narrowing this shim accepts versus the session manager it replaces:
-     * the manager preferred a didDoc endpoint once one arrived, whereas an
-     * absolute URL handed to `session.fetchHandler` survives `new URL(path,
-     * base)` untouched, so the stored host wins for the bundle's lifetime. That
-     * only matters if the account's PDS moved, and the next cold start pins the
-     * newly persisted endpoint.
-     */
-    const session = makeSession(fetchMock, DIDDOC_PDS_HOST)
-    const client = buildPdsClient(routeSessionToPds(session, PDS_HOST))
-
-    await client.call(com.atproto.server.getSession, {})
-
-    expect(urlsOf(fetchMock)).toEqual([
-      `${PDS_HOST}/xrpc/com.atproto.server.getSession`,
-    ])
-  })
-
-  it('lets the session route by didDoc when nothing is pinned', async () => {
-    /*
-     * The counterpart: a bundle built with no stored `pdsUrl` goes straight over
-     * the session, which resolves against its own didDoc endpoint.
-     */
-    const client = buildPdsClient(makeSession(fetchMock, DIDDOC_PDS_HOST))
+  it('defers to a didDoc the session already carries', async () => {
+    const client = buildPdsClient(makeRoutedSession(PDS_HOST, DIDDOC_PDS_HOST))
 
     await client.call(com.atproto.server.getSession, {})
 
@@ -377,6 +481,51 @@ describe('routeSessionToPds', () => {
       `${DIDDOC_PDS_HOST}/xrpc/com.atproto.server.getSession`,
     ])
   })
+
+  it('refreshes against the login service, then follows the new didDoc', async () => {
+    const session = makeRoutedSession(PDS_HOST)
+    const client = buildPdsClient(session)
+
+    await session.refresh()
+
+    expect(urlsOf(fetchMock)).toEqual([
+      `${SERVICE}/xrpc/com.atproto.server.refreshSession`,
+    ])
+    expect(
+      headersFor(fetchMock, 'com.atproto.server.refreshSession').get(
+        'authorization',
+      ),
+    ).toBe('Bearer refresh-jwt')
+    fetchMock.mockClear()
+
+    await client.call(com.atproto.server.getSession, {})
+
+    expect(urlsOf(fetchMock)).toEqual([
+      `${DIDDOC_PDS_HOST}/xrpc/com.atproto.server.getSession`,
+    ])
+    expect(
+      headersFor(fetchMock, 'com.atproto.server.getSession').get(
+        'authorization',
+      ),
+    ).toBe('Bearer access-jwt-2')
+  })
+
+  it.each([undefined, 'not a url'])(
+    'leaves the session on its own service for a stored pdsUrl of %p',
+    async pdsUrl => {
+      const data = sessionAccountToSessionData(makeAccount())
+      expect(routeSessionDataToPds(data, pdsUrl)).toBe(data)
+
+      await buildPdsClient(makeRoutedSession(pdsUrl)).call(
+        com.atproto.server.getSession,
+        {},
+      )
+
+      expect(urlsOf(fetchMock)).toEqual([
+        `${SERVICE}/xrpc/com.atproto.server.getSession`,
+      ])
+    },
+  )
 })
 
 describe('getUnauthenticatedThrowingClient', () => {

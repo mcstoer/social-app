@@ -1,7 +1,9 @@
-import {useCallback, useEffect} from 'react'
+import {Activity, useCallback, useEffect, useState} from 'react'
 import {BackHandler, useWindowDimensions, View} from 'react-native'
-import {Drawer} from 'react-native-drawer-layout'
+import {Drawer, useDrawerProgress} from 'react-native-drawer-layout'
+import {useAnimatedReaction} from 'react-native-reanimated'
 import {useSafeAreaInsets} from 'react-native-safe-area-context'
+import {scheduleOnRN} from 'react-native-worklets'
 import {NavigationBar} from 'expo-navigation-bar'
 import {StatusBar} from 'expo-status-bar'
 import {BottomSheetOutlet} from '@bsky.app/bottom-sheet'
@@ -12,6 +14,7 @@ import {useDedupe} from '#/lib/hooks/useDedupe'
 import {useIntentHandler} from '#/lib/hooks/useIntentHandler'
 import {useNotificationsHandler} from '#/lib/hooks/useNotificationHandler'
 import {useOTAUpdateRecovery} from '#/lib/hooks/useOTAUpdates'
+import {useNotificationChannels} from '#/lib/notifications/channels'
 import {useNotificationsRegistration} from '#/lib/notifications/notifications'
 import {isStateAtTabRoot} from '#/lib/routes/helpers'
 import {useDialogFullyExpandedCountContext} from '#/state/dialogs'
@@ -28,7 +31,8 @@ import {TakendownNavigator} from '#/screens/TakendownNavigator'
 import {atoms as a, select, useBreakpoints, useTheme} from '#/alf'
 import {setSystemUITheme} from '#/alf/util/systemUI'
 import {AgeAssuranceRedirectDialog} from '#/components/ageAssurance/AgeAssuranceRedirectDialog'
-import {GlobalAtmosphereFirstActionWelcomeDialog} from '#/components/atmosphere/Dialogs/AtmosphereFirstActionWelcomeDialog'
+import {GlobalAtmosphereFirstActionWelcomeDialog} from '#/components/atmosphere/dialogs/AtmosphereFirstActionWelcomeDialog'
+import {useDialogControl} from '#/components/Dialog'
 import {EmailDialog} from '#/components/dialogs/EmailDialog'
 import {GetVskyEncryptionKeysDialog} from '#/components/dialogs/GetVskyEncryptionKeysDialog'
 import {InAppBrowserConsentDialog} from '#/components/dialogs/InAppBrowserConsent'
@@ -54,6 +58,7 @@ import {NoAccessScreen} from '#/ageAssurance/components/NoAccessScreen'
 import {RedirectOverlay} from '#/ageAssurance/components/RedirectOverlay'
 import {PassiveAnalytics} from '#/analytics/PassiveAnalytics'
 import {IS_ANDROID, IS_IOS, IS_LIQUID_GLASS} from '#/env'
+import {InviteFriendsDialog} from '#/features/inviteFriends'
 import {RoutesContainer, TabsNavigator} from '#/Navigation'
 import {Composer} from './Composer'
 import {DrawerContent} from './Drawer'
@@ -66,6 +71,7 @@ function ShellInner() {
 
   useNotificationsRegistration()
   useNotificationsHandler()
+  useNotificationChannels()
 
   useEffect(() => {
     if (IS_ANDROID) {
@@ -167,7 +173,7 @@ function DrawerLayout({children}: {children: React.ReactNode}) {
     }
   }, [hasTabletSidebar, isDrawerOpen, setIsDrawerOpen])
 
-  const renderDrawerContent = useCallback(() => <DrawerContent />, [])
+  const renderDrawerContent = useCallback(() => <LazyDrawerContent />, [])
   const onOpenDrawer = useCallback(
     () => setIsDrawerOpen(true),
     [setIsDrawerOpen],
@@ -180,7 +186,14 @@ function DrawerLayout({children}: {children: React.ReactNode}) {
   return (
     <Drawer
       renderDrawerContent={renderDrawerContent}
-      drawerStyle={{width: Math.min(400, winDim.width * 0.8)}}
+      drawerStyle={[
+        {width: Math.min(400, winDim.width * 0.8)},
+        /*
+         * The library defaults to white, which shows for the frames between
+         * a swipe starting and the hidden Activity becoming visible.
+         */
+        t.atoms.bg,
+      ]}
       configureGestureHandler={handler => {
         if (swipeEnabled) {
           if (isDrawerOpen) {
@@ -238,6 +251,41 @@ function DrawerLayout({children}: {children: React.ReactNode}) {
       }}>
       {children}
     </Drawer>
+  )
+}
+
+/**
+ * Keeps the closed drawer out of the startup commit: hidden Activity content
+ * renders at idle priority, and its effects wait until it's shown.
+ */
+function LazyDrawerContent() {
+  const isDrawerOpen = useIsDrawerOpen()
+  const progress = useDrawerProgress()
+  const [isOnScreen, setIsOnScreen] = useState(false)
+  const inviteFriendsControl = useDialogControl()
+
+  /*
+   * Progress leaves 0 on the UI thread as soon as the drawer moves (edge peek,
+   * swipe or tap), and only returns to 0 once it's fully closed. The open
+   * state alone flips too late for a swipe and too early on close.
+   */
+  useAnimatedReaction(
+    () => progress.get() > 0,
+    (onScreen, prev) => {
+      if (onScreen !== prev) {
+        scheduleOnRN(setIsOnScreen, onScreen)
+      }
+    },
+  )
+
+  return (
+    <>
+      <Activity mode={isDrawerOpen || isOnScreen ? 'visible' : 'hidden'}>
+        <DrawerContent inviteFriendsControl={inviteFriendsControl} />
+      </Activity>
+      {/* Outside the Activity, as the drawer closes while it's open */}
+      <InviteFriendsDialog control={inviteFriendsControl} />
+    </>
   )
 }
 

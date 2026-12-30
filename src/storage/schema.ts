@@ -58,6 +58,11 @@ export type Device = {
   trendingBetaEnabled: boolean
   devMode: boolean
   demoMode: boolean
+  /**
+   * Developer option: open the compat composer, built on the new composer
+   * engine (`#/features/composer/compat-ui`), instead of the legacy one.
+   */
+  compatComposerEnabled?: boolean
   activitySubscriptionsNudged?: boolean
   threadgateNudged?: boolean
   inviteFriendsFollowersPromoDismissed?: boolean
@@ -94,9 +99,16 @@ export type Device = {
   [PolicyUpdate202508]?: boolean
 }
 
+export type RecentSearch = {
+  type: 'term' | 'profile' | 'topic'
+  value: string
+}
+
 export type Account = {
+  searchHistory?: RecentSearch[]
   searchTermHistory?: string[]
   searchAccountHistory?: string[]
+  recentPostTopics?: string[]
 
   /**
    * The ISO date string of when this account's birthdate was last updated on

@@ -1,9 +1,15 @@
-import {type $Typed, type Client, XrpcResponseError} from '@atproto/lex'
+import {
+  type $Typed,
+  type Client,
+  XrpcFetchError,
+  XrpcResponseError,
+} from '@atproto/lex'
 import {type DidString, toDatetimeString} from '@atproto/syntax'
 import {EventEmitter} from 'eventemitter3'
 import {nanoid} from 'nanoid/non-secure'
 
 import {networkRetry} from '#/lib/async/retry'
+import {EMOJI_REACTION_LIMIT} from '#/lib/constants'
 import {
   isErrorMaybeAppPasswordPermissions,
   isNetworkError,
@@ -92,6 +98,12 @@ function toDeletedMessageView(
   }
 }
 
+type PendingReaction = {
+  emoji: string
+  reaction: chat.bsky.convo.defs.ReactionView | undefined
+  request: Promise<void>
+}
+
 export class Convo {
   private id: string
 
@@ -128,6 +140,7 @@ export class Convo {
       optimisticReplyTo?: $Typed<chat.bsky.convo.defs.MessageView>
     }
   > = new Map()
+  private pendingReactions = new Map<string, PendingReaction[]>()
   private deletedMessages: Set<string> = new Set()
   private relatedProfiles: Map<string, chat.bsky.actor.defs.ProfileViewBasic> =
     new Map()
@@ -156,6 +169,8 @@ export class Convo {
    */
   private updatesDuringResync:
     Map<string, chat.bsky.convo.defs.MessageView | null> | undefined
+  private updatesDuringHistory:
+    Map<string, chat.bsky.convo.defs.MessageView | null> | undefined
   /**
    * Bumped whenever the loaded messages are replaced, so a history fetch that
    * started before then can tell its page no longer lines up.
@@ -169,6 +184,7 @@ export class Convo {
   private startNewHistoryGeneration() {
     this.historyGeneration++
     this.isFetchingHistory = false
+    this.updatesDuringHistory = undefined
   }
 
   private emitter = new EventEmitter<{event: [ConvoEvent]}>()
@@ -585,6 +601,8 @@ export class Convo {
     this.pastMessages = new Map()
     this.newMessages = new Map()
     this.pendingMessages = new Map()
+    this.pendingReactions = new Map()
+    this.isProcessingPendingMessages = false
     this.deletedMessages = new Set()
     this.relatedProfiles = new Map()
     // Shadow updates fired while suspended are missed, so the overlay may be
@@ -610,8 +628,9 @@ export class Convo {
     }
 
     if (this.fetchMessageHistoryError) {
-      this.fetchMessageHistoryError.retry()
+      const {retry} = this.fetchMessageHistoryError
       this.fetchMessageHistoryError = undefined
+      retry()
       this.commit()
     }
 
@@ -815,6 +834,9 @@ export class Convo {
     if (this.fetchMessageHistoryError) return
 
     const generation = this.historyGeneration
+    // The log can deliver changes beyond the snapshot returned by this page.
+    const updates = new Map<string, chat.bsky.convo.defs.MessageView | null>()
+    this.updatesDuringHistory = updates
 
     try {
       this.isFetchingHistory = true
@@ -857,6 +879,9 @@ export class Convo {
           bsky.isType(chat.bsky.convo.defs.deletedMessageView, message) ||
           bsky.isType(chat.bsky.convo.defs.systemMessageView, message)
         ) {
+          const update = updates.get(message.id)
+          if (update === null) continue
+
           /*
            * If this message is already in new messages, it was added by the
            * firehose ingestion, and we can safely overwrite it. This trusts
@@ -865,7 +890,12 @@ export class Convo {
           if (this.newMessages.has(message.id)) {
             this.newMessages.delete(message.id)
           }
-          this.pastMessages.set(message.id, message)
+          this.pastMessages.set(
+            message.id,
+            update && bsky.isType(chat.bsky.convo.defs.messageView, message)
+              ? {...message, reactions: update.reactions}
+              : message,
+          )
         }
       }
     } catch (err) {
@@ -887,6 +917,7 @@ export class Convo {
       // a newer generation may have started its own fetch by now
       if (generation === this.historyGeneration) {
         this.isFetchingHistory = false
+        this.updatesDuringHistory = undefined
       }
       this.commit()
     }
@@ -1131,6 +1162,7 @@ export class Convo {
             this.newMessages.delete(ev.message.id)
             this.deletedMessages.add(ev.message.id)
             this.updatesDuringResync?.set(ev.message.id, null)
+            this.updatesDuringHistory?.set(ev.message.id, null)
             needsCommit = true
           } else if (
             (bsky.isType(chat.bsky.convo.defs.logAddReaction, ev) ||
@@ -1142,6 +1174,7 @@ export class Convo {
              * page may have it even if we don't, so that gets it too.
              */
             this.updatesDuringResync?.set(ev.message.id, ev.message)
+            this.updatesDuringHistory?.set(ev.message.id, ev.message)
             if (this.pastMessages.has(ev.message.id)) {
               this.pastMessages.set(ev.message.id, ev.message)
               needsCommit = true
@@ -1293,7 +1326,8 @@ export class Convo {
       {},
     )
 
-    const pendingMessage = Array.from(this.pendingMessages.values()).shift()
+    const queue = this.pendingMessages
+    const pendingMessage = Array.from(queue.values()).shift()
 
     /*
      * If there are no pending messages, we're done.
@@ -1313,35 +1347,42 @@ export class Convo {
         message,
       })
 
-      // remove from queue
-      this.pendingMessages.delete(id)
+      // Reset replaces the queue and releases its processing flag.
+      if (queue !== this.pendingMessages) return
 
-      /*
-       * Insert into `newMessages` as soon as we have a real ID. That way, when
-       * we get an event log back, we can replace in situ.
-       */
-      this.newMessages.set(res.id, {
-        ...res,
-        $type: 'chat.bsky.convo.defs#messageView',
-      })
+      // remove from queue
+      queue.delete(id)
+
+      this.insertAcknowledgedMessage(res)
       // render new message state, prior to firehose
       this.commit()
 
       // continue queue processing
-      await this.processPendingMessages()
+      if (queue === this.pendingMessages) await this.processPendingMessages()
     } catch (err) {
+      if (queue !== this.pendingMessages) return
       const e = err as Error
-      this.handleSendMessageFailure(e)
       this.isProcessingPendingMessages = false
+      this.handleSendMessageFailure(e)
     }
   }
 
+  private insertAcknowledgedMessage(message: chat.bsky.convo.defs.MessageView) {
+    const {id} = message
+    // History or the log may have already supplied this message.
+    if (this.pastMessages.has(id) || this.newMessages.has(id)) return
+
+    this.newMessages.set(id, {
+      ...message,
+      $type: 'chat.bsky.convo.defs#messageView',
+    })
+  }
+
   /*
-   * The lex client throws `XrpcResponseError`, so the status/message branch
-   * narrows on that class. Only
-   * a genuine server response carries a status: transport and internal lex
-   * failures are `XrpcInternalError`s and fall through to the generic arm,
-   * where `isNetworkError` keeps them out of the logs.
+   * Only a genuine server response (`XrpcResponseError`) carries a status.
+   * Transport failures never reach the server, so the lex client throws them
+   * as `XrpcFetchError` with no status - those must stay recoverable so the
+   * user gets "Tap to retry" when they come back online.
    */
   private handleSendMessageFailure(e: Error | XrpcResponseError) {
     if (e instanceof XrpcResponseError) {
@@ -1379,10 +1420,12 @@ export class Convo {
             break
         }
       }
+    } else if (e instanceof XrpcFetchError || isNetworkError(e)) {
+      this.pendingMessageFailure = 'recoverable'
     } else {
       this.pendingMessageFailure = 'unrecoverable'
 
-      if (!isNetworkError(e) && !isErrorMaybeAppPasswordPermissions(e)) {
+      if (!isErrorMaybeAppPasswordPermissions(e)) {
         logger.error(`handleSendMessageFailure received unknown error`, {
           safeMessage: e.message,
         })
@@ -1393,11 +1436,14 @@ export class Convo {
   }
 
   async batchRetryPendingMessages() {
-    if (this.pendingMessageFailure === null) return
+    if (this.isProcessingPendingMessages || this.pendingMessageFailure === null)
+      return
 
-    const messageArray = Array.from(this.pendingMessages.values())
+    const queue = this.pendingMessages
+    const messageArray = Array.from(queue.values())
     if (messageArray.length === 0) return
 
+    this.isProcessingPendingMessages = true
     this.pendingMessageFailure = null
     this.commit()
 
@@ -1417,28 +1463,31 @@ export class Convo {
         },
       )
 
-      /*
-       * Insert into `newMessages` as soon as we have a real ID. That way, when
-       * we get an event log back, we can replace in situ.
-       */
+      if (queue !== this.pendingMessages) return
+
       for (const item of items) {
-        this.newMessages.set(item.id, {
-          ...item,
-          $type: 'chat.bsky.convo.defs#messageView',
-        })
+        this.insertAcknowledgedMessage(item)
       }
 
       for (const pendingMessage of messageArray) {
-        this.pendingMessages.delete(pendingMessage.id)
+        queue.delete(pendingMessage.id)
       }
 
       this.commit()
 
       logger.debug(`sent ${this.pendingMessages.size} pending messages`, {})
     } catch (err) {
+      if (queue !== this.pendingMessages) return
       const e = err as Error
       this.handleSendMessageFailure(e)
+      return
+    } finally {
+      if (queue === this.pendingMessages)
+        this.isProcessingPendingMessages = false
     }
+
+    // Messages queued during the batch still need to be sent.
+    if (queue === this.pendingMessages) void this.processPendingMessages()
   }
 
   async deleteMessage(messageId: string) {
@@ -1506,7 +1555,7 @@ export class Convo {
         items.unshift({
           type: 'message',
           key: m.id,
-          message: this.tombstoneDeletedReplyTo(m),
+          message: this.tombstoneDeletedReplyTo(this.withPendingReactions(m)),
         })
       } else if (bsky.isType(chat.bsky.convo.defs.deletedMessageView, m)) {
         items.unshift({
@@ -1539,7 +1588,7 @@ export class Convo {
         items.push({
           type: 'message',
           key: m.id,
-          message: this.tombstoneDeletedReplyTo(m),
+          message: this.tombstoneDeletedReplyTo(this.withPendingReactions(m)),
         })
       } else if (bsky.isType(chat.bsky.convo.defs.deletedMessageView, m)) {
         items.push({
@@ -1606,145 +1655,135 @@ export class Convo {
     })
   }
 
-  /**
-   * Add an emoji reaction to a message
-   *
-   * @param messageId - the id of the message to add the reaction to
-   * @param emoji - must be one grapheme
-   */
-  async addReaction(messageId: string, emoji: string) {
-    const optimisticReaction: chat.bsky.convo.defs.ReactionView = {
-      value: emoji,
-      sender: {did: this.senderUserDid},
-      createdAt: toDatetimeString(new Date()),
-    }
-    let restore: null | (() => void) = null
-    if (this.pastMessages.has(messageId)) {
-      const prevMessage = this.pastMessages.get(messageId)
-      if (
-        bsky.isType(chat.bsky.convo.defs.messageView, prevMessage) &&
-        // skip optimistic update if reaction already exists
-        !prevMessage.reactions?.find(
-          reaction =>
-            reaction.sender.did === this.senderUserDid &&
-            reaction.value === emoji,
-        )
-      ) {
-        if (prevMessage.reactions) {
-          if (
-            prevMessage.reactions.filter(
-              reaction => reaction.sender.did === this.senderUserDid,
-            ).length >= 5
-          ) {
-            throw new Error('Maximum reactions reached')
-          }
-        }
-        this.pastMessages.set(messageId, {
-          ...prevMessage,
-          reactions: [...(prevMessage.reactions ?? []), optimisticReaction],
-        })
-        this.commit()
-        restore = () => {
-          this.pastMessages.set(messageId, prevMessage)
-          this.commit()
-        }
-      }
-    } else if (this.newMessages.has(messageId)) {
-      const prevMessage = this.newMessages.get(messageId)
-      if (
-        bsky.isType(chat.bsky.convo.defs.messageView, prevMessage) &&
-        !prevMessage.reactions?.find(reaction => reaction.value === emoji)
-      ) {
-        if (prevMessage.reactions && prevMessage.reactions.length >= 5)
-          throw new Error('Maximum reactions reached')
-        this.newMessages.set(messageId, {
-          ...prevMessage,
-          reactions: [...(prevMessage.reactions ?? []), optimisticReaction],
-        })
-        this.commit()
-        restore = () => {
-          this.newMessages.set(messageId, prevMessage)
-          this.commit()
-        }
-      }
-    }
-
-    try {
-      logger.debug(`Adding reaction ${emoji} to message ${messageId}`)
-      const data = await this.chatClient.call(chat.bsky.convo.addReaction, {
-        messageId,
-        value: emoji,
-        convoId: this.convoId,
-      })
-      if (bsky.isType(chat.bsky.convo.defs.messageView, data.message)) {
-        if (this.pastMessages.has(messageId)) {
-          this.pastMessages.set(messageId, data.message)
-          this.commit()
-        } else if (this.newMessages.has(messageId)) {
-          this.newMessages.set(messageId, data.message)
-          this.commit()
-        }
-      }
-    } catch (error) {
-      if (restore) restore()
-      throw error
-    }
+  private messageMap(messageId: string) {
+    return this.pastMessages.has(messageId)
+      ? this.pastMessages
+      : this.newMessages
   }
 
-  /*
-   * Remove a reaction from a message.
-   *
-   * @param messageId - The ID of the message to remove the reaction from.
-   * @param emoji - The emoji to remove.
-   */
-  async removeReaction(messageId: string, emoji: string) {
-    let restore: null | (() => void) = null
-    if (this.pastMessages.has(messageId)) {
-      const prevMessage = this.pastMessages.get(messageId)
-      if (bsky.isType(chat.bsky.convo.defs.messageView, prevMessage)) {
-        this.pastMessages.set(messageId, {
-          ...prevMessage,
-          reactions: prevMessage.reactions?.filter(
-            reaction =>
-              reaction.value !== emoji ||
-              reaction.sender.did !== this.senderUserDid,
-          ),
-        })
-        this.commit()
-        restore = () => {
-          this.pastMessages.set(messageId, prevMessage)
-          this.commit()
-        }
-      }
-    } else if (this.newMessages.has(messageId)) {
-      const prevMessage = this.newMessages.get(messageId)
-      if (bsky.isType(chat.bsky.convo.defs.messageView, prevMessage)) {
-        this.newMessages.set(messageId, {
-          ...prevMessage,
-          reactions: prevMessage.reactions?.filter(
-            reaction =>
-              reaction.value !== emoji ||
-              reaction.sender.did !== this.senderUserDid,
-          ),
-        })
-        this.commit()
-        restore = () => {
-          this.newMessages.set(messageId, prevMessage)
-          this.commit()
-        }
-      }
+  private ownReaction(
+    message: chat.bsky.convo.defs.MessageView,
+    emoji: string,
+  ) {
+    return message.reactions?.find(
+      reaction =>
+        reaction.sender.did === this.senderUserDid && reaction.value === emoji,
+    )
+  }
+
+  private withReaction(
+    message: chat.bsky.convo.defs.MessageView,
+    emoji: string,
+    reaction: chat.bsky.convo.defs.ReactionView | undefined,
+  ) {
+    const current = this.ownReaction(message, emoji)
+    if (current === reaction) return message
+
+    const others = message.reactions?.filter(item => item !== current) ?? []
+    return {...message, reactions: reaction ? [...others, reaction] : others}
+  }
+
+  private withPendingReactions(message: chat.bsky.convo.defs.MessageView) {
+    for (const {emoji, reaction} of this.pendingReactions.get(message.id) ??
+      []) {
+      message = this.withReaction(message, emoji, reaction)
+    }
+    return message
+  }
+
+  async addReaction(messageId: string, emoji: string) {
+    const message = this.messageMap(messageId).get(messageId)
+    const visible = bsky.isType(chat.bsky.convo.defs.messageView, message)
+      ? this.withPendingReactions(message)
+      : undefined
+    const existing = visible && this.ownReaction(visible, emoji)
+    if (
+      !existing &&
+      (visible?.reactions?.filter(
+        reaction => reaction.sender.did === this.senderUserDid,
+      ).length ?? 0) >= EMOJI_REACTION_LIMIT
+    ) {
+      throw new Error('Maximum reactions reached')
     }
 
-    try {
-      logger.debug(`Removing reaction ${emoji} from message ${messageId}`)
-      await this.chatClient.call(chat.bsky.convo.removeReaction, {
-        messageId,
+    await this.updateReaction(
+      messageId,
+      emoji,
+      existing ?? {
         value: emoji,
-        convoId: this.convoId,
-      })
-    } catch (error) {
-      if (restore) restore()
-      throw error
+        sender: {did: this.senderUserDid},
+        createdAt: toDatetimeString(new Date()),
+      },
+    )
+  }
+
+  async removeReaction(messageId: string, emoji: string) {
+    await this.updateReaction(messageId, emoji, undefined)
+  }
+
+  private async updateReaction(
+    messageId: string,
+    emoji: string,
+    reaction: chat.bsky.convo.defs.ReactionView | undefined,
+  ) {
+    const queues = this.pendingReactions
+    const pending = queues.get(messageId) ?? []
+    queues.set(messageId, pending)
+
+    // Order changes to the same emoji. Independent emojis can settle in either order.
+    const previous = pending.findLast(update => update.emoji === emoji)?.request
+    const send = async () => {
+      if (this.pendingReactions !== queues) {
+        throw new Error(
+          'Reaction request canceled because the conversation was reset',
+        )
+      }
+
+      const before = this.messageMap(messageId).get(messageId)
+      const previousReaction = bsky.isType(
+        chat.bsky.convo.defs.messageView,
+        before,
+      )
+        ? this.ownReaction(before, emoji)
+        : undefined
+      const params = {messageId, value: emoji, convoId: this.convoId}
+      const data = reaction
+        ? await this.chatClient.call(chat.bsky.convo.addReaction, params)
+        : await this.chatClient.call(chat.bsky.convo.removeReaction, params)
+
+      if (this.pendingReactions !== queues) return
+
+      // Keep newer log updates and merge only the reaction this request changed.
+      const messages = this.messageMap(messageId)
+      const current = messages.get(messageId)
+      if (
+        bsky.isType(chat.bsky.convo.defs.messageView, current) &&
+        this.ownReaction(current, emoji)?.createdAt ===
+          previousReaction?.createdAt
+      ) {
+        messages.set(
+          messageId,
+          this.withReaction(
+            current,
+            emoji,
+            this.ownReaction(data.message, emoji),
+          ),
+        )
+      }
+    }
+    const request = previous
+      ? previous.then(send, send)
+      : Promise.resolve().then(send)
+    const update = {emoji, reaction, request}
+    pending.push(update)
+    this.commit()
+
+    try {
+      await request
+    } finally {
+      pending.splice(pending.indexOf(update), 1)
+      if (pending.length === 0) queues.delete(messageId)
+      if (queues === this.pendingReactions) this.commit()
     }
   }
 

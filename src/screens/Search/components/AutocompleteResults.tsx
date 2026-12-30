@@ -1,17 +1,22 @@
 import {memo} from 'react'
-import {TouchableOpacity, View, type ViewStyle} from 'react-native'
+import {View} from 'react-native'
+import {useKeyboardState} from 'react-native-keyboard-controller'
 import {useLingui} from '@lingui/react/macro'
 
 import {useModerationOpts} from '#/state/preferences/moderation-opts'
-import {SearchProfileCard} from '#/screens/Search/components/SearchProfileCard'
-import {atoms as a, native, useTheme} from '#/alf'
+import {
+  SearchProfileRow,
+  SearchRow,
+  SearchTopicRow,
+} from '#/screens/Search/components/SearchRows'
+import {atoms as a} from '#/alf'
 import {type AutocompleteItem} from '#/components/Autocomplete'
+import {useTopicAutocomplete} from '#/components/Autocomplete/useTopicAutocomplete'
+import {MagnifyingGlass_Stroke2_Corner0_Rounded as SearchIcon} from '#/components/icons/MagnifyingGlass'
 import * as Layout from '#/components/Layout'
-import {Link} from '#/components/Link'
 import {Loader} from '#/components/Loader'
-import {Text} from '#/components/Typography'
 import {useAnalytics} from '#/analytics'
-import {IS_NATIVE} from '#/env'
+import {IS_ANDROID} from '#/env'
 import type * as bsky from '#/types/bsky'
 
 let AutocompleteResults = ({
@@ -21,6 +26,7 @@ let AutocompleteResults = ({
   onSubmit,
   onResultPress,
   onProfileClick,
+  onTopicClick,
 }: {
   items: AutocompleteItem[]
   isFetching: boolean
@@ -28,38 +34,53 @@ let AutocompleteResults = ({
   onSubmit: () => void
   onResultPress: () => void
   onProfileClick: (profile: bsky.profile.AnyProfileView) => void
+  onTopicClick: (value: string) => void
 }): React.ReactNode => {
   const ax = useAnalytics()
   const {t: l} = useLingui()
   const moderationOpts = useModerationOpts()
+  const topics = useTopicAutocomplete(searchText)
+  const profilesLoading = (isFetching && !items.length) || !moderationOpts
+  const label = l`Search for “${searchText}”`
+  const keyboardHeight = useKeyboardState(state =>
+    state.isVisible ? state.height : 0,
+  )
 
   return (
-    <>
-      {(isFetching && !items.length) || !moderationOpts ? (
-        <Layout.Content>
-          <View style={[a.py_xl, a.align_center]}>
-            <Loader size="xl" />
-          </View>
-        </Layout.Content>
+    <Layout.Content
+      automaticallyAdjustKeyboardInsets
+      contentContainerStyle={
+        IS_ANDROID ? {paddingBottom: keyboardHeight} : undefined
+      }
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode={IS_ANDROID ? 'none' : 'on-drag'}>
+      {profilesLoading && topics.length === 0 ? (
+        <View style={[a.py_xl, a.align_center]}>
+          <Loader size="xl" />
+        </View>
       ) : (
-        <Layout.Content
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag">
-          <SearchLinkCard
-            label={l`Search for “${searchText}”`}
-            onPress={native(onSubmit)}
-            to={
-              IS_NATIVE
-                ? undefined
-                : `/search?q=${encodeURIComponent(searchText)}`
-            }
-            style={a.border_b}
+        <>
+          <SearchRow
+            name={label}
+            label={label}
+            icon={SearchIcon}
+            onPress={onSubmit}
           />
+          {topics.map(topic => (
+            <SearchTopicRow
+              key={topic.key}
+              value={topic.value}
+              counts={topic}
+              trending={topic.trending}
+              onPress={() => onTopicClick(topic.value)}
+            />
+          ))}
           {items.map((item, index) => {
-            if (item.type !== 'profile') return null
+            if (item.type !== 'profile' || !moderationOpts) return null
             return (
-              <SearchProfileCard
+              <SearchProfileRow
                 key={item.key}
+                testID={`searchAutoCompleteResult-${item.profile.handle}`}
                 profile={item.profile}
                 moderationOpts={moderationOpts}
                 onPress={() => {
@@ -73,55 +94,10 @@ let AutocompleteResults = ({
               />
             )
           })}
-          <View style={{height: 200}} />
-        </Layout.Content>
+        </>
       )}
-    </>
+    </Layout.Content>
   )
 }
 AutocompleteResults = memo(AutocompleteResults)
 export {AutocompleteResults}
-
-let SearchLinkCard = ({
-  label,
-  to,
-  onPress,
-  style,
-}: {
-  label: string
-  to?: string
-  onPress?: () => void
-  style?: ViewStyle
-}): React.ReactNode => {
-  const t = useTheme()
-
-  const inner = (
-    <View
-      style={[a.flex_1, a.py_lg, a.px_md, t.atoms.border_contrast_low, style]}>
-      <Text emoji style={[a.text_md, t.atoms.text]}>
-        {label}
-      </Text>
-    </View>
-  )
-
-  if (onPress) {
-    return (
-      <TouchableOpacity
-        onPress={onPress}
-        accessibilityLabel={label}
-        accessibilityHint="">
-        {inner}
-      </TouchableOpacity>
-    )
-  }
-
-  if (to) {
-    return (
-      <Link label={label} to={to}>
-        {inner}
-      </Link>
-    )
-  }
-
-  return inner
-}

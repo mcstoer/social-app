@@ -1,0 +1,1728 @@
+diff --git a/Libraries/ReactNative/BridgelessUIManager.js b/Libraries/ReactNative/BridgelessUIManager.js
+index 2e9811e2cb35bd51287f2021ca17e949e84274fc..bef9ed743f88626e10bcc62031ea6981dcf79e6c 100644
+--- a/Libraries/ReactNative/BridgelessUIManager.js
++++ b/Libraries/ReactNative/BridgelessUIManager.js
+@@ -64,6 +64,11 @@ const getUIManagerConstants: ?() => {
+   [viewManagerName: string]: ViewManagerConfig,
+ } = global.RN$LegacyInterop_UIManager_getConstants;
+ 
++const getConstantsForViewManager: ?(
++  viewManagerName: string,
++) => ?ViewManagerConfig =
++  global.RN$LegacyInterop_UIManager_getConstantsForViewManager;
++
+ const getUIManagerConstantsCached = (function () {
+   let wasCalledOnce = false;
+   let result: {[viewManagerName: string]: ViewManagerConfig} = {};
+@@ -71,16 +76,23 @@ const getUIManagerConstantsCached = (function () {
+     if (!wasCalledOnce) {
+       result = nullthrows(getUIManagerConstants)();
+       wasCalledOnce = true;
++      // Android sends only the names of the eager view managers. Build each
++      // view config on first use. The config is the same.
++      const eagerViewManagerNames = result.EagerViewManagerNames;
++      if (Array.isArray(eagerViewManagerNames)) {
++        delete result.EagerViewManagerNames;
++        const constants = result;
++        eagerViewManagerNames.forEach((viewManagerName: string) => {
++          defineLazyObjectProperty(constants, viewManagerName, {
++            get: () => nullthrows(getConstantsForViewManager)(viewManagerName),
++          });
++        });
++      }
+     }
+     return result;
+   };
+ })();
+ 
+-const getConstantsForViewManager: ?(
+-  viewManagerName: string,
+-) => ?ViewManagerConfig =
+-  global.RN$LegacyInterop_UIManager_getConstantsForViewManager;
+-
+ const getDefaultEventTypes: ?() => ViewManagerConfig =
+   global.RN$LegacyInterop_UIManager_getDefaultEventTypes;
+ 
+@@ -453,8 +465,20 @@ const UIManagerJS: UIManagerJSInterface & {[string]: ViewManagerConfig} = {
+ };
+ 
+ if (getUIManagerConstants) {
+-  Object.keys(getUIManagerConstantsCached()).forEach(viewConfigName => {
+-    UIManagerJS[viewConfigName] = getUIManagerConstantsCached()[viewConfigName];
++  const constants = getUIManagerConstantsCached();
++  Object.keys(constants).forEach(viewConfigName => {
++    const descriptor = Object.getOwnPropertyDescriptor(
++      constants,
++      viewConfigName,
++    );
++    if (descriptor != null && descriptor.get != null) {
++      // Do not build a lazy view config here.
++      defineLazyObjectProperty(UIManagerJS, viewConfigName, {
++        get: () => constants[viewConfigName],
++      });
++    } else {
++      UIManagerJS[viewConfigName] = constants[viewConfigName];
++    }
+   });
+ 
+   if (UIManagerJS.getConstants().ViewManagerNames) {
+diff --git a/React/Fabric/Mounting/ComponentViews/ScrollView/RCTPullToRefreshViewComponentView.mm b/React/Fabric/Mounting/ComponentViews/ScrollView/RCTPullToRefreshViewComponentView.mm
+index 60160efb163d91813fa2ca7ca758b51afcf261e1..fb646fe945ffe4aa4a386f80a1e42a90180691f1 100644
+--- a/React/Fabric/Mounting/ComponentViews/ScrollView/RCTPullToRefreshViewComponentView.mm
++++ b/React/Fabric/Mounting/ComponentViews/ScrollView/RCTPullToRefreshViewComponentView.mm
+@@ -42,6 +42,32 @@ - (void)setRefreshing:(BOOL)refreshing
+ @implementation RCTPullToRefreshViewComponentView {
+   UIRefreshControl *_refreshControl;
+   RCTScrollViewComponentView *__weak _scrollViewComponentView;
++  /*
++   * Deferred props: updateProps runs during the Create mount mutation, before
++   * _attach puts the control on the scroll view, and writes to a detached
++   * UIRefreshControl are hazardous:
++   *
++   * - tintColor: writing it to a detached control permanently suppresses the
++   *   pull-to-refresh trigger haptic on iOS 17.4+
++   *   (https://github.com/facebook/react-native/issues/43388).
++   *
++   * - progressViewOffset (the bounds.origin shift): on iOS 26 the control's
++   *   _UIRefreshControlModernContentView positions itself at whatever
++   *   bounds.origin it observes when it is CREATED - at insertion into the
++   *   scroll view, or earlier if a pre-attach property write materializes it -
++   *   and keeps that y forever (width tracks, y never re-pins; verified via
++   *   on-device frame logging, Aug 2026). A pre-attach shift is therefore
++   *   baked into the content view's own frame and cancelled exactly, hiding
++   *   the spinner. Applied post-attach, the content view has already been
++   *   created at origin 0 and the same bounds shift works as intended.
++   *
++   * Both props are parked here and applied only once the control is inside
++   * the scroll view.
++   */
++  UIColor *_pendingTintColor;
++  BOOL _hasPendingTintColor;
++  CGFloat _pendingProgressViewOffset;
++  BOOL _hasPendingProgressViewOffset;
+   // This variable keeps track of whether the view is recycled or not. Once the view is recycled, the component
+   // creates a new instance of UIRefreshControl, resetting the native props to the default values.
+   // However, when recycling, we are keeping around the old _props. The flag is used to force the application
+@@ -79,10 +105,25 @@ + (ComponentDescriptorProvider)componentDescriptorProvider
+   return concreteComponentDescriptorProvider<PullToRefreshViewComponentDescriptor>();
+ }
+ 
++// Recycled instances get all props force-applied in updateProps, which runs
++// before the new UIRefreshControl is inserted into the scroll view hierarchy;
++// touching the control that early suppresses the pull-to-refresh haptic on
++// iOS 17.4+ (react-native#43388). Opting out of recycling keeps every mount on
++// the untouched-before-attach path. Refresh controls are rare and cheap, so
++// losing recycling for them is negligible.
+++ (BOOL)shouldBeRecycled
++{
++  return NO;
++}
++
+ - (void)prepareForRecycle
+ {
+   [super prepareForRecycle];
+   _scrollViewComponentView = nil;
++  _pendingTintColor = nil;
++  _hasPendingTintColor = NO;
++  _pendingProgressViewOffset = 0;
++  _hasPendingProgressViewOffset = NO;
+   [self _initializeUIRefreshControl];
+   _recycled = YES;
+ }
+@@ -93,7 +134,8 @@ - (void)updateProps:(const Props::Shared &)props oldProps:(const Props::Shared &
+   const auto &newConcreteProps = static_cast<const PullToRefreshViewProps &>(*props);
+ 
+   if (_recycled || newConcreteProps.tintColor != oldConcreteProps.tintColor) {
+-    _refreshControl.tintColor = RCTUIColorFromSharedColor(newConcreteProps.tintColor);
++    // Deferred until the control is inside the scroll view (#43388).
++    [self _updateTintColor:RCTUIColorFromSharedColor(newConcreteProps.tintColor)];
+   }
+ 
+   if (_recycled || newConcreteProps.progressViewOffset != oldConcreteProps.progressViewOffset) {
+@@ -141,11 +183,50 @@ - (void)handleUIControlEventValueChanged
+ 
+ - (void)_updateProgressViewOffset:(Float)progressViewOffset
+ {
++  _pendingProgressViewOffset = progressViewOffset;
++  _hasPendingProgressViewOffset = YES;
++  // Applies immediately for runtime changes while the control is attached;
++  // pre-attach sets wait until the control is inside the scroll view (see the
++  // _pendingProgressViewOffset declaration).
++  [self _applyPendingProgressViewOffsetIfPossible];
++  if (_hasPendingProgressViewOffset) {
++    [self setNeedsLayout];
++  }
++}
++
++- (void)_applyPendingProgressViewOffsetIfPossible
++{
++  if (!_hasPendingProgressViewOffset || ![_refreshControl.superview isKindOfClass:[UIScrollView class]]) {
++    return;
++  }
+   _refreshControl.bounds = CGRectMake(
+       _refreshControl.bounds.origin.x,
+-      -progressViewOffset,
++      -_pendingProgressViewOffset,
+       _refreshControl.bounds.size.width,
+       _refreshControl.bounds.size.height);
++  _hasPendingProgressViewOffset = NO;
++}
++
++- (void)_updateTintColor:(UIColor *)tintColor
++{
++  _pendingTintColor = tintColor;
++  _hasPendingTintColor = YES;
++  // Applies immediately for runtime changes while the control is attached;
++  // pre-attach sets wait until the control is inside the scroll view.
++  [self _applyPendingTintColorIfPossible];
++  if (_hasPendingTintColor) {
++    [self setNeedsLayout];
++  }
++}
++
++- (void)_applyPendingTintColorIfPossible
++{
++  if (!_hasPendingTintColor || ![_refreshControl.superview isKindOfClass:[UIScrollView class]]) {
++    return;
++  }
++  _refreshControl.tintColor = _pendingTintColor;
++  _pendingTintColor = nil;
++  _hasPendingTintColor = NO;
+ }
+ 
+ - (void)_updateTitle
+@@ -153,7 +234,12 @@ - (void)_updateTitle
+   const auto &concreteProps = static_cast<const PullToRefreshViewProps &>(*_props);
+ 
+   if (concreteProps.title.empty()) {
+-    _refreshControl.attributedTitle = nil;
++    // Avoid touching the control when there is nothing to clear - writing
++    // attributedTitle (even nil) before the control is in the scroll view
++    // hierarchy can suppress the pull-to-refresh haptic (#43388).
++    if (_refreshControl.attributedTitle != nil) {
++      _refreshControl.attributedTitle = nil;
++    }
+     return;
+   }
+ 
+@@ -172,6 +258,18 @@ - (void)layoutSubviews
+ {
+   [super layoutSubviews];
+ 
++  /*
++   * Fallback for the pending props: _attach applies them right after the
++   * refreshControl assignment (insertion is synchronous there on current iOS),
++   * but should UIKit ever defer the insertion to a later layout pass, re-arm
++   * and retry until the control is actually inside the scroll view.
++   */
++  [self _applyPendingTintColorIfPossible];
++  [self _applyPendingProgressViewOffsetIfPossible];
++  if ((_hasPendingTintColor || _hasPendingProgressViewOffset) && _scrollViewComponentView != nil) {
++    [self setNeedsLayout];
++  }
++
+   // Attempts to begin refreshing before the initial layout are ignored by _refreshControl. So if the control is
+   // refreshing when mounted, we need to call beginRefreshing in layoutSubviews or it won't work.
+   if (self.window) {
+@@ -209,6 +307,15 @@ - (void)_attach
+ 
+     // This ensures that layoutSubviews is called. Without this, recycled instances won't refresh on mount
+     [self setNeedsLayout];
++
++    /*
++     * The assignment above inserts the control (and creates its content view)
++     * synchronously on current iOS - verified via frame logging - so the
++     * pending props can be applied immediately. layoutSubviews is the fallback
++     * if insertion is ever deferred.
++     */
++    [self _applyPendingTintColorIfPossible];
++    [self _applyPendingProgressViewOffsetIfPossible];
+   }
+ }
+ 
+diff --git a/React/Fabric/Mounting/ComponentViews/ScrollView/RCTScrollViewComponentView.mm b/React/Fabric/Mounting/ComponentViews/ScrollView/RCTScrollViewComponentView.mm
+index bbbead7488c1f6125b76a92e2ca15dabbf7c23a4..f275c2c9eee980a4805c7a590a073575e5682832 100644
+--- a/React/Fabric/Mounting/ComponentViews/ScrollView/RCTScrollViewComponentView.mm
++++ b/React/Fabric/Mounting/ComponentViews/ScrollView/RCTScrollViewComponentView.mm
+@@ -745,6 +745,8 @@ - (void)prepareForRecycle
+   // container frame after zoomScale reset (which may have mutated it in RTL).
+   _contentSize = CGSizeZero;
+   ((RCTEnhancedScrollView *)_scrollView).baseContentInset = RCTUIEdgeInsetsFromEdgeInsets(props.contentInset);
++  // The keyboard handler sets the vertical indicator inset directly, outside _props.
++  _scrollView.scrollIndicatorInsets = RCTUIEdgeInsetsFromEdgeInsets(props.scrollIndicatorInsets);
+   // We set the default behavior to "never" so that iOS
+   // doesn't do weird things to UIScrollView insets automatically
+   // and keeps it as an opt-in behavior.
+diff --git a/React/Fabric/Mounting/ComponentViews/TextInput/RCTTextInputComponentView.mm b/React/Fabric/Mounting/ComponentViews/TextInput/RCTTextInputComponentView.mm
+index e042d4868a0fcefcf11cd83ca0a5dde9874415b0..3e1a9a9af6aabd71a2fc73ef34b9655cdf203bda 100644
+--- a/React/Fabric/Mounting/ComponentViews/TextInput/RCTTextInputComponentView.mm
++++ b/React/Fabric/Mounting/ComponentViews/TextInput/RCTTextInputComponentView.mm
+@@ -399,6 +399,10 @@ - (void)updateLayoutMetrics:(const LayoutMetrics &)layoutMetrics
+     _previousContentSize = _backedTextInputView.contentSize;
+     static_cast<const TextInputEventEmitter &>(*_eventEmitter).onContentSizeChange([self _textInputMetrics]);
+   }
++
++  if (layoutMetrics.frame.size.height > oldLayoutMetrics.frame.size.height) {
++    [self _scrollCaretIntoEnclosingScrollView];
++  }
+ }
+ 
+ - (void)prepareForRecycle
+@@ -910,6 +914,47 @@ - (void)scrollCursorIntoView
+   }
+ }
+ 
++/*
++ * A multiline input grows one commit after UIKit has inserted the newline. UIKit reveals the caret
++ * synchronously inside the text change and never again when the frame changes. While scrolling is
++ * disabled the text container tracks the frame, so at that moment the new line has no layout yet and
++ * UIKit reveals the previous line instead; the new line then sits under the keyboard until the next
++ * keystroke. Reveal it here, right after the taller frame has been applied, so growth and scroll land
++ * in the same frame.
++ */
++- (void)_scrollCaretIntoEnclosingScrollView
++{
++  if (![_backedTextInputView isKindOfClass:[UITextView class]] || !_backedTextInputView.isFirstResponder) {
++    return;
++  }
++
++  UIScrollView *enclosingScrollView = nil;
++  for (UIView *view = self.superview; view != nil; view = view.superview) {
++    if ([view isKindOfClass:[UIScrollView class]]) {
++      enclosingScrollView = (UIScrollView *)view;
++      break;
++    }
++  }
++  if (enclosingScrollView == nil) {
++    return;
++  }
++
++  UITextRange *selectedTextRange = _backedTextInputView.selectedTextRange;
++  if (selectedTextRange == nil) {
++    return;
++  }
++
++  [_backedTextInputView layoutIfNeeded];
++  CGRect caretRect = [_backedTextInputView caretRectForPosition:selectedTextRange.end];
++  if (CGRectIsNull(caretRect) || CGRectIsInfinite(caretRect) || CGRectGetMaxY(caretRect) <= 0) {
++    return;
++  }
++
++  CGRect caretRectInScrollView = [_backedTextInputView convertRect:caretRect toView:enclosingScrollView];
++  // Keep the same breathing room UIKit adds when it reveals the caret itself.
++  [enclosingScrollView scrollRectToVisible:CGRectInset(caretRectInScrollView, 0, -4) animated:NO];
++}
++
+ - (void)_setMultiline:(BOOL)multiline
+ {
+   [_backedTextInputView removeFromSuperview];
+diff --git a/React/Fabric/Mounting/ComponentViews/View/RCTViewComponentView.mm b/React/Fabric/Mounting/ComponentViews/View/RCTViewComponentView.mm
+index ce85971d0b8fc27385f20667e508c80ba883189f..ddb95205bcdffc39f46481d53459e9684c90e9e1 100644
+--- a/React/Fabric/Mounting/ComponentViews/View/RCTViewComponentView.mm
++++ b/React/Fabric/Mounting/ComponentViews/View/RCTViewComponentView.mm
+@@ -997,9 +997,17 @@ static void RCTAddContourEffectToLayer(
+   } else {
+     CGSize imageSize = image.size;
+     UIEdgeInsets imageCapInsets = image.capInsets;
++    // The stretchable middle is whatever lies between the cap insets. The image
++    // may be larger than capInsets + 1 (its size is ceil'd to whole points), so
++    // deriving the middle from the caps rather than assuming a 1pt band keeps
++    // the bottom/right caps at their true size. A phantom cap here makes the
++    // caps overflow sub-pixel-sized layers (e.g. hairline borders), and the
++    // squeezed mesh + nearest-neighbor filtering drops the stroke entirely.
+     CGRect contentsCenter = CGRect{
+         CGPoint{imageCapInsets.left / imageSize.width, imageCapInsets.top / imageSize.height},
+-        CGSize{(CGFloat)1.0 / imageSize.width, (CGFloat)1.0 / imageSize.height}};
++        CGSize{
++            (imageSize.width - imageCapInsets.left - imageCapInsets.right) / imageSize.width,
++            (imageSize.height - imageCapInsets.top - imageCapInsets.bottom) / imageSize.height}};
+     layer.contents = (id)image.CGImage;
+     layer.contentsScale = image.scale;
+ 
+diff --git a/React/Views/RCTBorderDrawing.m b/React/Views/RCTBorderDrawing.m
+index 472885ca0c39a6642bdb1e01d8aace0f68ddc515..8c20d8585c44d61957ce152a274c76469c56ddf0 100644
+--- a/React/Views/RCTBorderDrawing.m
++++ b/React/Views/RCTBorderDrawing.m
+@@ -213,6 +213,123 @@ static CGPathRef RCTPathCreateOuterOutline(BOOL drawToEdge, CGRect rect, RCTCorn
+   return renderer;
+ }
+ 
++static id RCTSolidBorderImageCacheColor(UIColor *color)
++{
++  if (color == nil) {
++    return [NSNull null];
++  }
++  // A dynamic color resolves differently per trait collection, so an image drawn with it can't be reused.
++  return [color resolvedColorWithTraitCollection:[UITraitCollection currentTraitCollection]] == color ? color : nil;
++}
++
++// Key of the solid border image cache. It hashes the radii and widths itself: NSArray hashes by count
++// and NSValue gives every struct of a custom type the same hash.
++@interface RCTSolidBorderImageCacheKey : NSObject
++@end
++
++@implementation RCTSolidBorderImageCacheKey {
++  RCTCornerRadii _cornerRadii;
++  UIEdgeInsets _borderInsets;
++  NSArray *_colors;
++  BOOL _drawToEdge;
++  NSUInteger _hash;
++}
++
++- (instancetype)initWithCornerRadii:(RCTCornerRadii)cornerRadii
++                       borderInsets:(UIEdgeInsets)borderInsets
++                             colors:(NSArray *)colors
++                         drawToEdge:(BOOL)drawToEdge
++{
++  if (self = [super init]) {
++    _cornerRadii = cornerRadii;
++    _borderInsets = borderInsets;
++    _colors = colors;
++    _drawToEdge = drawToEdge;
++    const CGFloat values[] = {
++        cornerRadii.topLeftHorizontal,
++        cornerRadii.topLeftVertical,
++        cornerRadii.topRightHorizontal,
++        cornerRadii.topRightVertical,
++        cornerRadii.bottomLeftHorizontal,
++        cornerRadii.bottomLeftVertical,
++        cornerRadii.bottomRightHorizontal,
++        cornerRadii.bottomRightVertical,
++        borderInsets.top,
++        borderInsets.left,
++        borderInsets.bottom,
++        borderInsets.right,
++    };
++    NSUInteger hash = drawToEdge;
++    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
++      uint64_t bits;
++      memcpy(&bits, &values[i], sizeof(bits));
++      hash = hash * 31 + (NSUInteger)(bits ^ (bits >> 32));
++    }
++    for (id color in colors) {
++      hash = hash * 31 + [color hash];
++    }
++    _hash = hash;
++  }
++  return self;
++}
++
++- (NSUInteger)hash
++{
++  return _hash;
++}
++
++- (BOOL)isEqual:(id)object
++{
++  if (![object isKindOfClass:[RCTSolidBorderImageCacheKey class]]) {
++    return NO;
++  }
++  RCTSolidBorderImageCacheKey *other = object;
++  return _hash == other->_hash && _drawToEdge == other->_drawToEdge &&
++      memcmp(&_cornerRadii, &other->_cornerRadii, sizeof(RCTCornerRadii)) == 0 &&
++      memcmp(&_borderInsets, &other->_borderInsets, sizeof(UIEdgeInsets)) == 0 &&
++      [_colors isEqualToArray:other->_colors];
++}
++
++@end
++
++// A stretchable border image doesn't depend on the view size, only on these inputs, so views with the
++// same border can share one image instead of each drawing its own.
++static RCTSolidBorderImageCacheKey *RCTSolidBorderImageCacheKeyFor(
++    RCTCornerRadii cornerRadii,
++    UIEdgeInsets borderInsets,
++    RCTBorderColors borderColors,
++    UIColor *backgroundColor,
++    BOOL drawToEdge)
++{
++  id top = RCTSolidBorderImageCacheColor(borderColors.top);
++  id left = RCTSolidBorderImageCacheColor(borderColors.left);
++  id bottom = RCTSolidBorderImageCacheColor(borderColors.bottom);
++  id right = RCTSolidBorderImageCacheColor(borderColors.right);
++  id background = RCTSolidBorderImageCacheColor(backgroundColor);
++  if (top == nil || left == nil || bottom == nil || right == nil || background == nil) {
++    return nil;
++  }
++  return [[RCTSolidBorderImageCacheKey alloc] initWithCornerRadii:cornerRadii
++                                                     borderInsets:borderInsets
++                                                           colors:@[ top, left, bottom, right, background ]
++                                                       drawToEdge:drawToEdge];
++}
++
++// Stretchable images grow with the corner radii, so the cache is bounded by bytes, not only by count.
++static const NSUInteger RCTSolidBorderImageCacheMaxImageCost = 512 * 1024;
++
++static NSCache<RCTSolidBorderImageCacheKey *, UIImage *> *RCTSolidBorderImageCache(void)
++{
++  static NSCache<RCTSolidBorderImageCacheKey *, UIImage *> *cache;
++  static dispatch_once_t onceToken;
++  dispatch_once(&onceToken, ^{
++    cache = [NSCache new];
++    cache.countLimit = 64;
++    cache.totalCostLimit = 4 * 1024 * 1024;
++  });
++  return cache;
++}
++
+ static UIImage *RCTGetSolidBorderImage(
+     RCTCornerRadii cornerRadii,
+     CGSize viewSize,
+@@ -223,6 +340,8 @@ static CGPathRef RCTPathCreateOuterOutline(BOOL drawToEdge, CGRect rect, RCTCorn
+ {
+   const BOOL hasCornerRadii = RCTCornerRadiiAreAboveThreshold(cornerRadii);
+   const RCTCornerInsets cornerInsets = RCTGetCornerInsets(cornerRadii, borderInsets);
++  // Keyed by the widths as passed in, since the corner insets above are computed from them before rounding.
++  const UIEdgeInsets unroundedBorderInsets = borderInsets;
+ 
+   // Incorrect render for borders that are not proportional to device pixel: borders get stretched and become
+   // significantly bigger than expected.
+@@ -239,6 +358,16 @@ static CGPathRef RCTPathCreateOuterOutline(BOOL drawToEdge, CGRect rect, RCTCorn
+       (borderInsets.top + cornerInsets.topRight.height + borderInsets.bottom + cornerInsets.bottomLeft.height <=
+        viewSize.height);
+ 
++  RCTSolidBorderImageCacheKey *const cacheKey = makeStretchable
++      ? RCTSolidBorderImageCacheKeyFor(cornerRadii, unroundedBorderInsets, borderColors, backgroundColor, drawToEdge)
++      : nil;
++  if (cacheKey != nil) {
++    UIImage *cachedImage = [RCTSolidBorderImageCache() objectForKey:cacheKey];
++    if (cachedImage != nil) {
++      return cachedImage;
++    }
++  }
++
+   UIEdgeInsets edgeInsets =
+       (UIEdgeInsets){borderInsets.top + MAX(cornerInsets.topLeft.height, cornerInsets.topRight.height),
+                      borderInsets.left + MAX(cornerInsets.topLeft.width, cornerInsets.bottomLeft.width),
+@@ -417,6 +546,13 @@ static CGPathRef RCTPathCreateOuterOutline(BOOL drawToEdge, CGRect rect, RCTCorn
+ 
+   if (makeStretchable) {
+     image = [image resizableImageWithCapInsets:edgeInsets];
++    if (cacheKey != nil) {
++      CGImageRef cgImage = image.CGImage;
++      const NSUInteger cost = CGImageGetBytesPerRow(cgImage) * CGImageGetHeight(cgImage);
++      if (cost <= RCTSolidBorderImageCacheMaxImageCost) {
++        [RCTSolidBorderImageCache() setObject:image forKey:cacheKey cost:cost];
++      }
++    }
+   }
+ 
+   return image;
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/runtime/CoreReactPackage.kt b/ReactAndroid/src/main/java/com/facebook/react/runtime/CoreReactPackage.kt
+index de6735cdbfbcf9acd02455655bc61e41670f0724..6538461334b637116bdbcc9b4608837198c2286b 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/runtime/CoreReactPackage.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/runtime/CoreReactPackage.kt
+@@ -7,13 +7,22 @@
+ 
+ package com.facebook.react.runtime
+ 
++import com.facebook.fbreact.specs.NativeDevMenuSpec
++import com.facebook.fbreact.specs.NativeDevSettingsSpec
++import com.facebook.fbreact.specs.NativeDeviceEventManagerSpec
++import com.facebook.fbreact.specs.NativeDeviceInfoSpec
++import com.facebook.fbreact.specs.NativeExceptionsManagerSpec
++import com.facebook.fbreact.specs.NativeHeadlessJsTaskSupportSpec
++import com.facebook.fbreact.specs.NativeLogBoxSpec
++import com.facebook.fbreact.specs.NativePlatformConstantsAndroidSpec
++import com.facebook.fbreact.specs.NativeSourceCodeSpec
+ import com.facebook.react.BaseReactPackage
+ import com.facebook.react.bridge.NativeModule
+ import com.facebook.react.bridge.ReactApplicationContext
+ import com.facebook.react.common.ClassFinder
++import com.facebook.react.common.annotations.VisibleForTesting
+ import com.facebook.react.devsupport.LogBoxModule
+ import com.facebook.react.devsupport.interfaces.DevSupportManager
+-import com.facebook.react.module.annotations.ReactModule
+ import com.facebook.react.module.annotations.ReactModuleList
+ import com.facebook.react.module.model.ReactModuleInfo
+ import com.facebook.react.module.model.ReactModuleInfoProvider
+@@ -26,7 +35,6 @@ import com.facebook.react.modules.debug.DevSettingsModule
+ import com.facebook.react.modules.debug.SourceCodeModule
+ import com.facebook.react.modules.deviceinfo.DeviceInfoModule
+ import com.facebook.react.modules.systeminfo.AndroidInfoModule
+-import java.util.HashMap
+ 
+ @ReactModuleList(
+     nativeModules =
+@@ -87,35 +95,61 @@ internal class CoreReactPackage(
+     }
+   }
+ 
+-  private fun fallbackForMissingClass(): ReactModuleInfoProvider {
+-    // In OSS case, the annotation processor does not run. We fall back on creating this byhand
+-    val moduleList: Array<Class<out NativeModule>> =
+-        arrayOf<Class<out NativeModule>>(
+-            AndroidInfoModule::class.java,
+-            DeviceInfoModule::class.java,
+-            SourceCodeModule::class.java,
+-            DevMenuModule::class.java,
+-            DevSettingsModule::class.java,
+-            DeviceEventManagerModule::class.java,
+-            LogBoxModule::class.java,
+-            ExceptionsManagerModule::class.java,
+-            HeadlessJsTaskSupportModule::class.java,
+-        )
+-    val reactModuleInfoMap: MutableMap<String, ReactModuleInfo> = HashMap()
+-    for (moduleClass in moduleList) {
+-      val reactModule = moduleClass.getAnnotation(ReactModule::class.java)
+-      if (reactModule != null) {
+-        reactModuleInfoMap[reactModule.name] =
+-            ReactModuleInfo(
+-                reactModule.name,
+-                moduleClass.name,
+-                reactModule.canOverrideExistingModule,
+-                reactModule.needsEagerInit,
+-                reactModule.isCxxModule,
+-                ReactModuleInfo.classIsTurboModule(moduleClass),
++  @VisibleForTesting
++  internal fun fallbackForMissingClass(): ReactModuleInfoProvider {
++    // In the OSS case, the annotation processor does not run. The module infos are written by hand
++    // so that startup does not load each module class and read its annotation by reflection.
++    // ReactModuleInfoProviderTest checks them against the @ReactModule annotations.
++    val reactModuleInfoMap =
++        listOf(
++                turboModuleInfo(
++                    NativePlatformConstantsAndroidSpec.NAME,
++                    "com.facebook.react.modules.systeminfo.AndroidInfoModule",
++                ),
++                turboModuleInfo(
++                    NativeDeviceInfoSpec.NAME,
++                    "com.facebook.react.modules.deviceinfo.DeviceInfoModule",
++                ),
++                turboModuleInfo(
++                    NativeSourceCodeSpec.NAME,
++                    "com.facebook.react.modules.debug.SourceCodeModule",
++                ),
++                turboModuleInfo(
++                    NativeDevMenuSpec.NAME,
++                    "com.facebook.react.modules.debug.DevMenuModule",
++                ),
++                turboModuleInfo(
++                    NativeDevSettingsSpec.NAME,
++                    "com.facebook.react.modules.debug.DevSettingsModule",
++                ),
++                turboModuleInfo(
++                    NativeDeviceEventManagerSpec.NAME,
++                    "com.facebook.react.modules.core.DeviceEventManagerModule",
++                ),
++                turboModuleInfo(
++                    NativeLogBoxSpec.NAME,
++                    "com.facebook.react.devsupport.LogBoxModule",
++                ),
++                turboModuleInfo(
++                    NativeExceptionsManagerSpec.NAME,
++                    "com.facebook.react.modules.core.ExceptionsManagerModule",
++                ),
++                turboModuleInfo(
++                    NativeHeadlessJsTaskSupportSpec.NAME,
++                    "com.facebook.react.modules.core.HeadlessJsTaskSupportModule",
++                ),
+             )
+-      }
+-    }
++            .associateBy { it.name }
+     return ReactModuleInfoProvider { reactModuleInfoMap }
+   }
++
++  private fun turboModuleInfo(name: String, className: String): ReactModuleInfo =
++      ReactModuleInfo(
++          name = name,
++          className = className,
++          canOverrideExistingModule = false,
++          needsEagerInit = false,
++          isCxxModule = false,
++          isTurboModule = true,
++      )
+ }
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/runtime/ReactInstance.kt b/ReactAndroid/src/main/java/com/facebook/react/runtime/ReactInstance.kt
+index de3416e75f46c169fdc28dcb5f7e3c7483d447a3..d436889dbc09b0090f7e6f878d31eb9dad77fa4f 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/runtime/ReactInstance.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/runtime/ReactInstance.kt
+@@ -223,12 +223,6 @@ internal class ReactInstance(
+       UIConstantsProviderBinding.install(
+           // Use unbuffered RuntimeExecutor to install binding
+           unbufferedRuntimeExecutor,
+-          // Here we are construncting the return value for UManager.getConstants call.
+-          // The old architectre relied on the constatnts struct to contain:
+-          // 1. Eagerly loaded view configs for all native components.
+-          // 2. genericBubblingEventTypes.
+-          // 3. genericDirectEventTypes.
+-          // We want to match this beahavior.
+           { Arguments.makeNativeMap(UIManagerModuleConstantsHelper.defaultExportableEventTypes) },
+           ConstantsForViewManagerProvider { viewManagerName: String ->
+             val viewManager =
+@@ -236,10 +230,16 @@ internal class ReactInstance(
+                     ?: return@ConstantsForViewManagerProvider null
+             getConstantsForViewManager(viewManager, customDirectEvents)
+           },
++          // Here we are constructing the return value for UIManager.getConstants call.
++          // The old architecture relied on the constants struct to contain:
++          // 1. Eagerly loaded view configs for all native components.
++          // 2. genericBubblingEventTypes.
++          // 3. genericDirectEventTypes.
++          // We want to match this behavior. To keep startup fast, only the names of the eager
++          // view managers are sent. JS builds each of their view configs on first use, with
++          // getConstantsForViewManager, which returns the same config.
+           {
+-            val viewManagers: List<ViewManager<*, *>> =
+-                ArrayList(viewManagerResolver.eagerViewManagerMap.values)
+-            val constants = createConstants(viewManagers, customDirectEvents)
++            val constants = createConstants(viewManagerResolver.eagerViewManagerMap.keys)
+ 
+             val lazyViewManagers = viewManagerResolver.lazyViewManagerNames
+             if (!lazyViewManagers.isEmpty()) {
+@@ -585,18 +585,15 @@ internal class ReactInstance(
+     }
+ 
+     private fun createConstants(
+-        viewManagers: List<ViewManager<in Nothing, in Nothing>>,
+-        customDirectEvents: MutableMap<String, Any>?,
++        eagerViewManagerNames: Collection<String>
+     ): MutableMap<String, Any> {
+       ReactMarker.logMarker(ReactMarkerConstants.CREATE_UI_MANAGER_MODULE_CONSTANTS_START)
+       SystraceMessage.beginSection(Systrace.TRACE_TAG_REACT, "CreateUIManagerConstants")
+-          .arg("Lazy", false)
++          .arg("Lazy", true)
+           .flush()
+       try {
+-        return UIManagerModuleConstantsHelper.createConstants(
+-            viewManagers,
+-            null,
+-            customDirectEvents,
++        return UIManagerModuleConstantsHelper.createConstantsWithEagerViewManagerNames(
++            eagerViewManagerNames
+         )
+       } finally {
+         Systrace.endSection(Systrace.TRACE_TAG_REACT)
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/shell/MainReactPackage.kt b/ReactAndroid/src/main/java/com/facebook/react/shell/MainReactPackage.kt
+index 14b053b4196f00969e33a725710eb6647434f3f9..ecd50c2ed2e7d89690011b624416202a8265987b 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/shell/MainReactPackage.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/shell/MainReactPackage.kt
+@@ -8,6 +8,28 @@
+ package com.facebook.react.shell
+ 
+ import android.annotation.SuppressLint
++import com.facebook.fbreact.specs.NativeAccessibilityInfoSpec
++import com.facebook.fbreact.specs.NativeAnimatedModuleSpec
++import com.facebook.fbreact.specs.NativeAppStateSpec
++import com.facebook.fbreact.specs.NativeAppearanceSpec
++import com.facebook.fbreact.specs.NativeBlobModuleSpec
++import com.facebook.fbreact.specs.NativeClipboardSpec
++import com.facebook.fbreact.specs.NativeDevLoadingViewSpec
++import com.facebook.fbreact.specs.NativeDialogManagerAndroidSpec
++import com.facebook.fbreact.specs.NativeFileReaderModuleSpec
++import com.facebook.fbreact.specs.NativeI18nManagerSpec
++import com.facebook.fbreact.specs.NativeImageLoaderAndroidSpec
++import com.facebook.fbreact.specs.NativeImageStoreAndroidSpec
++import com.facebook.fbreact.specs.NativeIntentAndroidSpec
++import com.facebook.fbreact.specs.NativeNetworkingAndroidSpec
++import com.facebook.fbreact.specs.NativePermissionsAndroidSpec
++import com.facebook.fbreact.specs.NativeReactDevToolsRuntimeSettingsModuleSpec
++import com.facebook.fbreact.specs.NativeReactDevToolsSettingsManagerSpec
++import com.facebook.fbreact.specs.NativeShareModuleSpec
++import com.facebook.fbreact.specs.NativeSoundManagerSpec
++import com.facebook.fbreact.specs.NativeStatusBarManagerAndroidSpec
++import com.facebook.fbreact.specs.NativeToastAndroidSpec
++import com.facebook.fbreact.specs.NativeVibrationSpec
+ import com.facebook.react.BaseReactPackage
+ import com.facebook.react.ViewManagerOnDemandReactPackage
+ import com.facebook.react.animated.NativeAnimatedModule
+@@ -16,11 +38,10 @@ import com.facebook.react.bridge.NativeModule
+ import com.facebook.react.bridge.ReactApplicationContext
+ import com.facebook.react.common.ClassFinder
+ import com.facebook.react.common.annotations.UnstableReactNativeAPI
++import com.facebook.react.common.annotations.VisibleForTesting
+ import com.facebook.react.internal.featureflags.ReactNativeFeatureFlags
+-import com.facebook.react.module.annotations.ReactModule
+ import com.facebook.react.module.annotations.ReactModuleList
+ import com.facebook.react.module.model.ReactModuleInfo
+-import com.facebook.react.module.model.ReactModuleInfo.Companion.classIsTurboModule
+ import com.facebook.react.module.model.ReactModuleInfoProvider
+ import com.facebook.react.modules.accessibilityinfo.AccessibilityInfoModule
+ import com.facebook.react.modules.appearance.AppearanceModule
+@@ -250,55 +271,128 @@ constructor(private val config: MainPackageConfig? = null) :
+     }
+   }
+ 
+-  private fun fallbackForMissingClass(): ReactModuleInfoProvider {
+-    // In the OSS case, the annotation processor does not run.
+-    // We fall back to creating this by hand
+-    val moduleList: Array<Class<*>> =
+-        arrayOf(
+-                AccessibilityInfoModule::class.java,
+-                AppearanceModule::class.java,
+-                AppStateModule::class.java,
+-                BlobModule::class.java,
+-                DevLoadingModule::class.java,
+-                FileReaderModule::class.java,
+-                ClipboardModule::class.java,
+-                DialogModule::class.java,
+-                FrescoModule::class.java,
+-                I18nManagerModule::class.java,
+-                ImageLoaderModule::class.java,
+-                ImageStoreManager::class.java,
+-                IntentModule::class.java,
++  @VisibleForTesting
++  internal fun fallbackForMissingClass(): ReactModuleInfoProvider {
++    // In the OSS case, the annotation processor does not run. The module infos are written by hand
++    // so that startup does not load each module class and read its annotation by reflection.
++    // ReactModuleInfoProviderTest checks them against the @ReactModule annotations.
++    val moduleMap =
++        listOfNotNull(
++                turboModuleInfo(
++                    NativeAccessibilityInfoSpec.NAME,
++                    "com.facebook.react.modules.accessibilityinfo.AccessibilityInfoModule",
++                ),
++                turboModuleInfo(
++                    NativeAppearanceSpec.NAME,
++                    "com.facebook.react.modules.appearance.AppearanceModule",
++                ),
++                turboModuleInfo(
++                    NativeAppStateSpec.NAME,
++                    "com.facebook.react.modules.appstate.AppStateModule",
++                ),
++                turboModuleInfo(
++                    NativeBlobModuleSpec.NAME,
++                    "com.facebook.react.modules.blob.BlobModule",
++                ),
++                turboModuleInfo(
++                    NativeDevLoadingViewSpec.NAME,
++                    "com.facebook.react.modules.devloading.DevLoadingModule",
++                ),
++                turboModuleInfo(
++                    NativeFileReaderModuleSpec.NAME,
++                    "com.facebook.react.modules.blob.FileReaderModule",
++                ),
++                turboModuleInfo(
++                    NativeClipboardSpec.NAME,
++                    "com.facebook.react.modules.clipboard.ClipboardModule",
++                ),
++                turboModuleInfo(
++                    NativeDialogManagerAndroidSpec.NAME,
++                    "com.facebook.react.modules.dialog.DialogModule",
++                ),
++                turboModuleInfo(
++                    FrescoModule.NAME,
++                    "com.facebook.react.modules.fresco.FrescoModule",
++                    needsEagerInit = true,
++                ),
++                turboModuleInfo(
++                    NativeI18nManagerSpec.NAME,
++                    "com.facebook.react.modules.i18nmanager.I18nManagerModule",
++                ),
++                turboModuleInfo(
++                    NativeImageLoaderAndroidSpec.NAME,
++                    "com.facebook.react.modules.image.ImageLoaderModule",
++                ),
++                turboModuleInfo(
++                    NativeImageStoreAndroidSpec.NAME,
++                    "com.facebook.react.modules.camera.ImageStoreManager",
++                ),
++                turboModuleInfo(
++                    NativeIntentAndroidSpec.NAME,
++                    "com.facebook.react.modules.intent.IntentModule",
++                ),
+                 if (ReactNativeFeatureFlags.cxxNativeAnimatedEnabled()) null
+-                else NativeAnimatedModule::class.java,
+-                NetworkingModule::class.java,
+-                PermissionsModule::class.java,
+-                ReactDevToolsSettingsManagerModule::class.java,
+-                ReactDevToolsRuntimeSettingsModule::class.java,
+-                ShareModule::class.java,
+-                StatusBarModule::class.java,
+-                SoundManagerModule::class.java,
+-                ToastModule::class.java,
+-                VibrationModule::class.java,
+-                WebSocketModule::class.java,
++                else
++                    turboModuleInfo(
++                        NativeAnimatedModuleSpec.NAME,
++                        "com.facebook.react.animated.NativeAnimatedModule",
++                    ),
++                turboModuleInfo(
++                    NativeNetworkingAndroidSpec.NAME,
++                    "com.facebook.react.modules.network.NetworkingModule",
++                ),
++                turboModuleInfo(
++                    NativePermissionsAndroidSpec.NAME,
++                    "com.facebook.react.modules.permissions.PermissionsModule",
++                ),
++                turboModuleInfo(
++                    NativeReactDevToolsSettingsManagerSpec.NAME,
++                    "com.facebook.react.modules.reactdevtoolssettings.ReactDevToolsSettingsManagerModule",
++                ),
++                turboModuleInfo(
++                    NativeReactDevToolsRuntimeSettingsModuleSpec.NAME,
++                    "com.facebook.react.modules.devtoolsruntimesettings.ReactDevToolsRuntimeSettingsModule",
++                ),
++                turboModuleInfo(
++                    NativeShareModuleSpec.NAME,
++                    "com.facebook.react.modules.share.ShareModule",
++                ),
++                turboModuleInfo(
++                    NativeStatusBarManagerAndroidSpec.NAME,
++                    "com.facebook.react.modules.statusbar.StatusBarModule",
++                ),
++                turboModuleInfo(
++                    NativeSoundManagerSpec.NAME,
++                    "com.facebook.react.modules.sound.SoundManagerModule",
++                ),
++                turboModuleInfo(
++                    NativeToastAndroidSpec.NAME,
++                    "com.facebook.react.modules.toast.ToastModule",
++                ),
++                turboModuleInfo(
++                    NativeVibrationSpec.NAME,
++                    "com.facebook.react.modules.vibration.VibrationModule",
++                ),
++                turboModuleInfo(
++                    WebSocketModule.NAME,
++                    "com.facebook.react.modules.websocket.WebSocketModule",
++                ),
+             )
+-            .filterNotNull()
+-            .toTypedArray()
+-
+-    val moduleMap =
+-        moduleList
+-            .filter { it.isAnnotationPresent(ReactModule::class.java) }
+-            .associate { moduleClass ->
+-              val reactModule = checkNotNull(moduleClass.getAnnotation(ReactModule::class.java))
+-              reactModule.name to
+-                  ReactModuleInfo(
+-                      reactModule.name,
+-                      moduleClass.name,
+-                      reactModule.canOverrideExistingModule,
+-                      reactModule.needsEagerInit,
+-                      reactModule.isCxxModule,
+-                      classIsTurboModule(moduleClass),
+-                  )
+-            }
++            .associateBy { it.name }
+     return ReactModuleInfoProvider { moduleMap }
+   }
++
++  private fun turboModuleInfo(
++      name: String,
++      className: String,
++      needsEagerInit: Boolean = false,
++  ): ReactModuleInfo =
++      ReactModuleInfo(
++          name = name,
++          className = className,
++          canOverrideExistingModule = false,
++          needsEagerInit = needsEagerInit,
++          isCxxModule = false,
++          isTurboModule = true,
++      )
+ }
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/uimanager/UIManagerModuleConstantsHelper.kt b/ReactAndroid/src/main/java/com/facebook/react/uimanager/UIManagerModuleConstantsHelper.kt
+index f668f5c128930ef7ea0e44b317496b06076d6dbf..5b87573762d7136b545c83d4e780086b37d00755 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/uimanager/UIManagerModuleConstantsHelper.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/uimanager/UIManagerModuleConstantsHelper.kt
+@@ -39,6 +39,25 @@ internal object UIManagerModuleConstantsHelper {
+           ),
+       )
+ 
++  /**
++   * Generates [UIManagerModule] constants that contain only the names of the eager view managers,
++   * under `EagerViewManagerNames`. JS builds the config of each one on first use with
++   * `getConstantsForViewManager`, which returns the same config as [createConstants].
++   */
++  @JvmStatic
++  @JvmName("internal_createConstantsWithEagerViewManagerNames")
++  internal fun createConstantsWithEagerViewManagerNames(
++      eagerViewManagerNames: Collection<String>
++  ): MutableMap<String, Any> {
++    val constants: MutableMap<String, Any> = UIManagerModuleConstants.constants.toMutableMap()
++    constants["genericBubblingEventTypes"] = UIManagerModuleConstants.bubblingEventTypeConstants
++    constants["genericDirectEventTypes"] = UIManagerModuleConstants.directEventTypeConstants
++    if (eagerViewManagerNames.isNotEmpty()) {
++      constants["EagerViewManagerNames"] = ArrayList(eagerViewManagerNames)
++    }
++    return constants
++  }
++
+   @JvmStatic
+   val defaultExportableEventTypes: Map<String, Any>
+     get() =
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt b/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt
+index 8714a01fa84ab83c117d36544909aa5224085d8d..f3bf6e9fe9057b8bd0e404418c9c402b8051357d 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.kt
+@@ -162,6 +162,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+   private var dragging = false
+   private var pagingEnabled = false
+   private var postTouchRunnable: Runnable? = null
++  private var momentumEndPending = false
+   private var sendMomentumEvents = false
+   private var scrollPerfTag: String? = null
+   private var endBackground: Drawable? = null
+@@ -268,6 +269,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+     dragging = false
+     pagingEnabled = false
+     postTouchRunnable = null
++    momentumEndPending = false
+     _removeClippedSubviews = false
+     scrollEnabled = true
+     sendMomentumEvents = false
+@@ -1080,6 +1082,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+ 
+     if (sendMomentumEvents) {
+       ReactScrollViewHelper.emitScrollMomentumBeginEvent(this, velocityX, velocityY)
++      momentumEndPending = true
+     }
+ 
+     activelyScrolling = false
+@@ -1112,7 +1115,8 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+ 
+               if (stableFrames >= 3) {
+                 postTouchRunnable = null
+-                if (sendMomentumEvents) {
++                if (momentumEndPending) {
++                  momentumEndPending = false
+                   ReactScrollViewHelper.emitScrollMomentumEndEvent(this@ReactHorizontalScrollView)
+                 }
+                 // Kotlin name is notifyUserDrivenScrollEnded; the _internal suffix is
+@@ -1144,6 +1148,14 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+       postTouchRunnable = null
+       getFlingAnimator().cancel()
+     }
++    if (momentumEndPending) {
++      momentumEndPending = false
++      if (!dragging) {
++        ReactScrollViewHelper.emitScrollMomentumEndEvent(this)
++        ReactScrollViewHelper.notifyUserDrivenScrollEnded(this)
++        disableFpsListener()
++      }
++    }
+   }
+ 
+   private fun predictFinalScrollPosition(velocityX: Int): Int {
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt b/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt
+index 01cb197ff7b54970b43d09b60d230fbbf17734b7..7e0e08a8934051d27303d4d107ba05597b15cbbc 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.kt
+@@ -196,6 +196,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+   private var dragging = false
+   private var pagingEnabled = false
+   private var postTouchRunnable: Runnable? = null
++  private var momentumEndPending = false
+   private var sendMomentumEvents = false
+   private var scrollPerfTag: String? = null
+   private var endBackground: Drawable? = null
+@@ -243,6 +244,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+     dragging = false
+     pagingEnabled = false
+     postTouchRunnable = null
++    momentumEndPending = false
+     _removeClippedSubviews = false
+     scrollEnabled = true
+     sendMomentumEvents = false
+@@ -815,6 +817,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+     if (sendMomentumEvents) {
+       enableFpsListener()
+       ReactScrollViewHelper.emitScrollMomentumBeginEvent(this, velocityX, velocityY)
++      momentumEndPending = true
+     }
+ 
+     activelyScrolling = false
+@@ -837,7 +840,8 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+ 
+               if (stableFrames >= 3) {
+                 postTouchRunnable = null
+-                if (sendMomentumEvents) {
++                if (momentumEndPending) {
++                  momentumEndPending = false
+                   ReactScrollViewHelper.emitScrollMomentumEndEvent(this@ReactNestedScrollView)
+                 }
+                 // Kotlin name is notifyUserDrivenScrollEnded; the _internal suffix is
+@@ -866,6 +870,15 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+       postTouchRunnable = null
+       getFlingAnimator().cancel()
+     }
++    if (momentumEndPending) {
++      momentumEndPending = false
++      // A drag emits its own begin/end pair. Any other touch won't, so finish this fling now.
++      if (!dragging) {
++        ReactScrollViewHelper.emitScrollMomentumEndEvent(this)
++        ReactScrollViewHelper.notifyUserDrivenScrollEnded(this)
++        disableFpsListener()
++      }
++    }
+   }
+ 
+   // Predict where a fling would end up so we can scroll to the nearest snap offset.
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt b/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
+index fca6538d07749cbb0c2b62b19c8262216519fdef..fb667c963a5f740b4eb108f81001731fd4472118 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
+@@ -188,6 +188,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+   private var dragging = false
+   private var pagingEnabled = false
+   private var postTouchRunnable: Runnable? = null
++  private var momentumEndPending = false
+   private var sendMomentumEvents = false
+   private var scrollPerfTag: String? = null
+   private var endBackground: Drawable? = null
+@@ -235,6 +236,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+     dragging = false
+     pagingEnabled = false
+     postTouchRunnable = null
++    momentumEndPending = false
+     _removeClippedSubviews = false
+     scrollEnabled = true
+     sendMomentumEvents = false
+@@ -807,6 +809,7 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+     if (sendMomentumEvents) {
+       enableFpsListener()
+       ReactScrollViewHelper.emitScrollMomentumBeginEvent(this, velocityX, velocityY)
++      momentumEndPending = true
+     }
+ 
+     activelyScrolling = false
+@@ -829,7 +832,8 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+ 
+               if (stableFrames >= 3) {
+                 postTouchRunnable = null
+-                if (sendMomentumEvents) {
++                if (momentumEndPending) {
++                  momentumEndPending = false
+                   ReactScrollViewHelper.emitScrollMomentumEndEvent(this@ReactScrollView)
+                 }
+                 // Kotlin name is notifyUserDrivenScrollEnded; the _internal suffix is
+@@ -858,6 +862,15 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+       postTouchRunnable = null
+       getFlingAnimator().cancel()
+     }
++    if (momentumEndPending) {
++      momentumEndPending = false
++      // A drag emits its own begin/end pair. Any other touch won't, so finish this fling now.
++      if (!dragging) {
++        ReactScrollViewHelper.emitScrollMomentumEndEvent(this)
++        ReactScrollViewHelper.notifyUserDrivenScrollEnded(this)
++        disableFpsListener()
++      }
++    }
+   }
+ 
+   // Predict where a fling would end up so we can scroll to the nearest snap offset.
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/views/view/ReactViewGroup.kt b/ReactAndroid/src/main/java/com/facebook/react/views/view/ReactViewGroup.kt
+index cccf2b546b714aa60b308ad063e1b3eb22ceddd4..20837c48c9fc2d63b0b89ab707b03b5d1f75b31f 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/views/view/ReactViewGroup.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/views/view/ReactViewGroup.kt
+@@ -542,6 +542,13 @@ public open class ReactViewGroup public constructor(context: Context?) :
+     inSubviewClippingLoop = true
+     var clippedSoFar = 0
+     for (i in 0..<allChildrenCount) {
++      // Reentrant child removal during this loop can compact allChildren and leave a null at
++      // an index below allChildrenCount. A null entry means the view is already detached, so
++      // treat it as clipped instead of crashing.
++      if (childArray[i] == null) {
++        clippedSoFar++
++        continue
++      }
+       try {
+         updateSubviewClipStatus(clippingRect, i, clippedSoFar, excludedViewsSet)
+       } catch (ex: IndexOutOfBoundsException) {
+@@ -579,7 +586,9 @@ public open class ReactViewGroup public constructor(context: Context?) :
+   ) {
+     assertOnUiThread()
+ 
+-    val child = checkNotNull(allChildren?.get(idx))
++    // allChildren can be mutated reentrantly while a clipping pass is running, so a stale
++    // index can point at a null slot. Skip it instead of crashing.
++    val child = allChildren?.get(idx) ?: return
+     val intersects = clippingRect.intersects(child.left, child.top, child.right, child.bottom)
+     var needUpdateClippingRecursive = false
+ 
+diff --git a/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp b/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp
+index 8bbc1e1efaadfc1a1a6efa123f4d06bc5df6cd9a..4867579431148fda8b67b0123c592099ad0f5c3d 100644
+--- a/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp
++++ b/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp
+@@ -407,6 +407,12 @@ void ParagraphShadowNode::layout(LayoutContext layoutContext) {
+ 
+   auto measuredLayout = findUsableLayout(layoutContext.pointScaleFactor);
+ 
++#ifdef __APPLE__
++  // [Bluesky] The text view redraws when its attributed string changes.
++  const bool attributedStringChanged =
++      !(getStateData().attributedString == content.attributedString);
++#endif
++
+   if constexpr (
+       TextLayoutManagerExtended::supportsPreparedTextLayout() &&
+       std::is_constructible_v<
+@@ -444,6 +450,18 @@ void ParagraphShadowNode::layout(LayoutContext layoutContext) {
+     updateStateIfNeeded(content);
+   }
+ 
++#ifdef __APPLE__
++  // [Bluesky] Lay the text out now, off the main thread, for the content frame
++  // the text view will draw into. Otherwise its first draw does it on the main
++  // thread.
++  if (attributedStringChanged && !content.attributedString.isEmpty()) {
++    textLayoutManager_->prepareForDrawing(
++        content.attributedString,
++        content.paragraphAttributes,
++        layoutMetrics.getContentFrame().size);
++  }
++#endif
++
+   TextLayoutContext textLayoutContext{
+       .pointScaleFactor = layoutContext.pointScaleFactor,
+       .surfaceId = getSurfaceId(),
+diff --git a/ReactCommon/react/renderer/components/view/YogaLayoutableShadowNode.cpp b/ReactCommon/react/renderer/components/view/YogaLayoutableShadowNode.cpp
+index cca684c3382484271d16e4fb2c1c98b49ad8af59..a7bd84ac8751e3ae096d710de5f001c24f113bb5 100644
+--- a/ReactCommon/react/renderer/components/view/YogaLayoutableShadowNode.cpp
++++ b/ReactCommon/react/renderer/components/view/YogaLayoutableShadowNode.cpp
+@@ -615,11 +615,20 @@ YogaLayoutableShadowNode& YogaLayoutableShadowNode::cloneChildInPlace(
+ void YogaLayoutableShadowNode::setSize(Size size) const {
+   ensureUnsealed();
+ 
++  auto width = yoga::StyleSizeLength::points(size.width);
++  auto height = yoga::StyleSizeLength::points(size.height);
++
++  // Component descriptors call this from `adopt`, which runs on every clone.
++  // Dirtying the node when nothing changed would make every commit that clones
++  // it re-run layout over the whole tree.
+   auto style = yogaNode_.style();
+-  style.setDimension(
+-      yoga::Dimension::Width, yoga::StyleSizeLength::points(size.width));
+-  style.setDimension(
+-      yoga::Dimension::Height, yoga::StyleSizeLength::points(size.height));
++  if (width == style.dimension(yoga::Dimension::Width) &&
++      height == style.dimension(yoga::Dimension::Height)) {
++    return;
++  }
++
++  style.setDimension(yoga::Dimension::Width, width);
++  style.setDimension(yoga::Dimension::Height, height);
+   yogaNode_.setStyle(style);
+   yogaNode_.setDirty(true);
+ }
+@@ -654,6 +663,10 @@ void YogaLayoutableShadowNode::setPositionType(
+   ensureUnsealed();
+ 
+   auto style = yogaNode_.style();
++  if (style.positionType() == yoga::scopedEnum(positionType)) {
++    return;
++  }
++
+   style.setPositionType(yoga::scopedEnum(positionType));
+   yogaNode_.setStyle(style);
+   yogaNode_.setDirty(true);
+diff --git a/ReactCommon/react/renderer/scheduler/Scheduler.cpp b/ReactCommon/react/renderer/scheduler/Scheduler.cpp
+index a278fb2b3400ef6e73e9e5ec2b1602995fc18cfe..01c53a2abe1bfe6d405657e9fdf3b7518f8a49d3 100644
+--- a/ReactCommon/react/renderer/scheduler/Scheduler.cpp
++++ b/ReactCommon/react/renderer/scheduler/Scheduler.cpp
+@@ -36,7 +36,8 @@ Scheduler::Scheduler(
+     const SchedulerToolbox& schedulerToolbox,
+     UIManagerAnimationDelegate* animationDelegate,
+     SchedulerDelegate* delegate)
+-    : runtimeExecutor_(schedulerToolbox.runtimeExecutor),
++    : delegateInvalidated_(std::make_shared<std::atomic<bool>>(false)),
++      runtimeExecutor_(schedulerToolbox.runtimeExecutor),
+       contextContainer_(schedulerToolbox.contextContainer) {
+   // Creating a container for future `EventDispatcher` instance.
+   eventDispatcher_ = std::make_shared<std::optional<const EventDispatcher>>();
+@@ -188,6 +189,12 @@ Scheduler::~Scheduler() {
+   LOG(WARNING) << "Scheduler::~Scheduler() was called (address: " << this
+                << ").";
+ 
++  // Invalidate any lambdas already queued via scheduleRenderingUpdate that
++  // captured a raw delegate_ pointer; without this they'd dereference a
++  // dangling SchedulerDelegate after Scheduler teardown. (No replacement
++  // token is allocated here - Scheduler is going away.)
++  *delegateInvalidated_ = true;
++
+   auto weakRuntimeScheduler =
+       contextContainer_->find<std::weak_ptr<RuntimeScheduler>>(
+           RuntimeSchedulerKey);
+@@ -278,6 +285,19 @@ Scheduler::findComponentDescriptorByHandle_DO_NOT_USE_THIS_IS_BROKEN(
+ #pragma mark - Delegate
+ 
+ void Scheduler::setDelegate(SchedulerDelegate* delegate) {
++  if (delegate_ != delegate) {
++    // Mark the *current* token invalid: any rendering-update lambda already
++    // queued holds a shared_ptr to this atomic and will observe `true` on
++    // its next read, so it no-ops instead of calling into the previous
++    // delegate (which the caller is about to drop).
++    *delegateInvalidated_ = true;
++    // Then install a *fresh* token (a new atomic) so lambdas captured
++    // against the new delegate use their own non-invalidated flag.
++    // Reusing the previous atomic and flipping it back to `false` would
++    // re-arm the in-flight lambdas - exactly the use-after-free we're
++    // trying to prevent - because they share the same shared_ptr.
++    delegateInvalidated_ = std::make_shared<std::atomic<bool>>(false);
++  }
+   delegate_ = delegate;
+ }
+ 
+@@ -312,7 +332,11 @@ void Scheduler::uiManagerDidFinishTransaction(
+       runtimeScheduler_->scheduleRenderingUpdate(
+           surfaceId,
+           [delegate = delegate_,
++           invalidated = delegateInvalidated_,
+            mountingCoordinator = std::move(mountingCoordinator)]() {
++            if (*invalidated) {
++              return;
++            }
+             delegate->schedulerShouldRenderTransactions(mountingCoordinator);
+           });
+     } else {
+@@ -338,9 +362,13 @@ void Scheduler::uiManagerDidDispatchCommand(
+     runtimeScheduler_->scheduleRenderingUpdate(
+         shadowNode->getSurfaceId(),
+         [delegate = delegate_,
++         invalidated = delegateInvalidated_,
+          shadowView = std::move(shadowView),
+          commandName,
+          args]() {
++          if (*invalidated) {
++            return;
++          }
+           delegate->schedulerDidDispatchCommand(shadowView, commandName, args);
+         });
+   }
+diff --git a/ReactCommon/react/renderer/scheduler/Scheduler.h b/ReactCommon/react/renderer/scheduler/Scheduler.h
+index 139df24d68d342562131b51a8c232ca721f26628..fef41d3f27e961bf9e26ecbdab7dfe8cdf388742 100644
+--- a/ReactCommon/react/renderer/scheduler/Scheduler.h
++++ b/ReactCommon/react/renderer/scheduler/Scheduler.h
+@@ -125,6 +125,11 @@ class Scheduler final : public UIManagerDelegate {
+   friend class SurfaceHandler;
+ 
+   SchedulerDelegate *delegate_;
++  // Invalidation token captured by-value into lambdas deferred via
++  // runtimeScheduler_->scheduleRenderingUpdate. Set to true on delegate
++  // change or Scheduler destruction so a lambda that outlives its captured
++  // raw delegate pointer can no-op instead of dereferencing dangling memory.
++  std::shared_ptr<std::atomic<bool>> delegateInvalidated_;
+   SharedComponentDescriptorRegistry componentDescriptorRegistry_;
+   RuntimeExecutor runtimeExecutor_;
+   std::shared_ptr<UIManager> uiManager_;
+diff --git a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTFontUtils.mm b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTFontUtils.mm
+index 81a0b318e5fefe0a7e4a1f6767fdd08c4e740b39..2678ef3bea87db70a4ee2aec1cbc418ebf9681b0 100644
+--- a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTFontUtils.mm
++++ b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTFontUtils.mm
+@@ -385,6 +385,33 @@ static UIFontDescriptorSystemDesign RCTGetFontDescriptorSystemDesign(NSString *f
+   return systemDesigns[family];
+ }
+ 
++// Picking a face instantiates every face in the family, so resolved fonts are cached.
++static NSCache<NSString *, UIFont *> *RCTCustomFontCache(void)
++{
++  static NSCache<NSString *, UIFont *> *cache;
++  static dispatch_once_t onceToken;
++  dispatch_once(&onceToken, ^{
++    cache = [NSCache new];
++    [NSNotificationCenter.defaultCenter
++        addObserverForName:(NSNotificationName)kCTFontManagerRegisteredFontsChangedNotification
++                    object:nil
++                     queue:nil
++                usingBlock:^(NSNotification *) {
++                  [cache removeAllObjects];
++                }];
++  });
++  return cache;
++}
++
++static NSString *RCTCustomFontCacheKey(const RCTFontProperties &fontProperties, CGFloat effectiveFontSize)
++{
++  return [NSString stringWithFormat:@"%@/%.1f/%.2f/%ld",
++                                    fontProperties.family,
++                                    effectiveFontSize,
++                                    fontProperties.weight,
++                                    (long)fontProperties.style];
++}
++
+ UIFont *RCTFontWithFontProperties(RCTFontProperties fontProperties)
+ {
+   RCTFontProperties defaultFontProperties = RCTDefaultFontProperties();
+@@ -406,6 +433,9 @@ static UIFontDescriptorSystemDesign RCTGetFontDescriptorSystemDesign(NSString *f
+     // Handle system font as special case. This ensures that we preserve
+     // the specific metrics of the standard system font as closely as possible.
+     font = RCTDefaultFontWithFontProperties(fontProperties);
++  } else if (
++      (font = [RCTCustomFontCache() objectForKey:RCTCustomFontCacheKey(fontProperties, effectiveFontSize)]) != nil) {
++    // Resolved before; variants and variation settings are applied below.
+   } else {
+     NSArray<NSString *> *fontNames = [UIFont fontNamesForFamilyName:fontProperties.family];
+     UIFontWeight fontWeight = fontProperties.weight;
+@@ -447,6 +477,10 @@ static UIFontDescriptorSystemDesign RCTGetFontDescriptorSystemDesign(NSString *f
+         font = [UIFont fontWithName:fontNames[0] size:effectiveFontSize];
+       }
+     }
++
++    if (font != nil) {
++      [RCTCustomFontCache() setObject:font forKey:RCTCustomFontCacheKey(fontProperties, effectiveFontSize)];
++    }
+   }
+ 
+   // Apply font variants to font object.
+diff --git a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.h b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.h
+index 2cd7f1bce24745ef33e1e9efdde11a4e55adda17..9f6dfcbb7a98500a73bad2e3b26f55d8c616bc70 100644
+--- a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.h
++++ b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.h
+@@ -39,6 +39,15 @@ using RCTTextLayoutFragmentEnumerationBlock =
+                                                 layoutContext:(facebook::react::TextLayoutContext)layoutContext
+                                             layoutConstraints:(facebook::react::LayoutConstraints)layoutConstraints;
+ 
++/**
++ * [Bluesky] Lays out `attributedString` for a text view with a content frame
++ * of `size`, so that drawAttributedString: at that size doesn't lay it out
++ * again on the main thread. Can be called from any thread.
++ */
++- (void)prepareAttributedStringForDrawing:(const facebook::react::AttributedString &)attributedString
++                      paragraphAttributes:(facebook::react::ParagraphAttributes)paragraphAttributes
++                                     size:(CGSize)size;
++
+ - (void)drawAttributedString:(const facebook::react::AttributedString &)attributedString
+          paragraphAttributes:(facebook::react::ParagraphAttributes)paragraphAttributes
+                        frame:(CGRect)frame
+diff --git a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.mm b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.mm
+index 3e93b60e64be3b0f9bbd5d15fdb9965e8a5656d7..d32b2eae944aae3a024c34cd9f52b896fb71dfcd 100644
+--- a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.mm
++++ b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/RCTTextLayoutManager.mm
+@@ -18,11 +18,133 @@
+ #import <react/renderer/textlayoutmanager/TextMeasurementRounding.h>
+ #import <react/utils/ManagedObjectWrapper.h>
+ #import <react/utils/SimpleThreadSafeCache.h>
++#import <react/utils/hash_combine.h>
++
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
+ 
+ using namespace facebook::react;
+ 
++/*
++ * [Bluesky] Text layouts made off the main thread, so that a text view's first
++ * draw doesn't lay its text out again on the main thread.
++ *
++ * - Measuring keeps its laid-out text storage ("measured layouts").
++ * - After layout, ParagraphShadowNode asks for the text of every text view
++ *   whose content changed to be prepared at its final content frame size
++ *   ("prepared layouts"). That reuses a measured layout when it lays out the
++ *   same way, or lays the text out at exactly the frame size, as the draw
++ *   would.
++ * - The draw takes the prepared layout for its exact size and otherwise lays
++ *   the text out itself, as React Native does by default.
++ */
++namespace {
++
++struct RCTTextLayoutKey {
++  AttributedString attributedString;
++  ParagraphAttributes paragraphAttributes;
++
++  bool operator==(const RCTTextLayoutKey &rhs) const
++  {
++    return attributedString == rhs.attributedString && paragraphAttributes == rhs.paragraphAttributes;
++  }
++};
++
++struct RCTTextLayoutKeyHash {
++  size_t operator()(const RCTTextLayoutKey &key) const
++  {
++    return hash_combine(key.attributedString, key.paragraphAttributes);
++  }
++};
++
++struct RCTTextLayout {
++  NSTextStorage *textStorage;
++  // Size of the frame the text was laid out for. For measured layouts, the
++  // width of the text container and the measured height.
++  CGSize size;
++};
++
++/*
++ * Text layouts waiting to be taken, a few per key. Each layout is handed out
++ * once, so only one thread uses a text storage at a time. Keys that are never
++ * taken (text that is never drawn, or drawn at another size) are evicted
++ * oldest-first.
++ */
++template <size_t maxKeys_, size_t maxPerKey_>
++class RCTTextLayoutPool {
++ public:
++  void add(const RCTTextLayoutKey &key, RCTTextLayout layout)
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto &layouts = layouts_[key];
++    if (layouts.empty()) {
++      order_.push_back(key);
++    }
++    if (layouts.size() >= maxPerKey_) {
++      layouts.erase(layouts.begin());
++    }
++    layouts.push_back(std::move(layout));
++
++    while (order_.size() > maxKeys_) {
++      // A taken key stays in order_, so this can drop a newer layout for the
++      // same text. That text then just takes the default path.
++      layouts_.erase(order_.front());
++      order_.pop_front();
++    }
++  }
++
++  /*
++   * Removes and returns the newest layout for `key` that satisfies `matches`.
++   */
++  NSTextStorage *_Nullable take(const RCTTextLayoutKey &key, const std::function<bool(CGSize)> &matches)
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = layouts_.find(key);
++    if (it == layouts_.end()) {
++      return nil;
++    }
++
++    auto &layouts = it->second;
++    for (auto layout = layouts.rbegin(); layout != layouts.rend(); ++layout) {
++      if (matches(layout->size)) {
++        NSTextStorage *textStorage = layout->textStorage;
++        layouts.erase(std::next(layout).base());
++        if (layouts.empty()) {
++          layouts_.erase(it);
++        }
++        return textStorage;
++      }
++    }
++
++    return nil;
++  }
++
++ private:
++  std::mutex mutex_;
++  std::unordered_map<RCTTextLayoutKey, std::vector<RCTTextLayout>, RCTTextLayoutKeyHash> layouts_;
++  std::deque<RCTTextLayoutKey> order_;
++};
++
++// Yoga rounds frames to the pixel grid, so a frame can differ from the
++// measured size by a fraction of a point.
++constexpr CGFloat kRCTMeasuredTextLayoutTolerance = 0.5;
++// Prepared layouts are made for the same frame size the draw uses.
++constexpr CGFloat kRCTPreparedTextLayoutTolerance = 0.01;
++
++} // namespace
++
+ @implementation RCTTextLayoutManager {
+   SimpleThreadSafeCache<AttributedString, std::shared_ptr<void>, 256> _cache;
++  /*
++   * [Bluesky] See RCTTextLayoutPool. Yoga measures every text in a commit
++   * before any of them is prepared, and a screen can have a few hundred. Texts
++   * are often measured more than once while Yoga resolves flex sizes.
++   */
++  RCTTextLayoutPool<512, 3> _measuredLayouts;
++  RCTTextLayoutPool<512, 2> _preparedLayouts;
+ }
+ 
+ static NSLineBreakMode RCTNSLineBreakModeFromEllipsizeMode(EllipsizeMode ellipsizeMode)
+@@ -39,6 +161,21 @@ static NSLineBreakMode RCTNSLineBreakModeFromEllipsizeMode(EllipsizeMode ellipsi
+   }
+ }
+ 
++// Whether `value` (nil for none) is the value of `key` across the whole of `range`.
++static BOOL RCTAttributedStringHasAttributeThroughoutRange(
++    NSAttributedString *attributedString,
++    NSAttributedStringKey key,
++    id _Nullable value,
++    NSRange range)
++{
++  NSRange effectiveRange;
++  id current = [attributedString attribute:key
++                                   atIndex:range.location
++                     longestEffectiveRange:&effectiveRange
++                                   inRange:range];
++  return NSEqualRanges(effectiveRange, range) && (current == value || [current isEqual:value]);
++}
++
+ - (TextMeasurement)measureNSAttributedString:(NSAttributedString *)attributedString
+                          paragraphAttributes:(ParagraphAttributes)paragraphAttributes
+                                layoutContext:(TextLayoutContext)layoutContext
+@@ -64,10 +201,67 @@ - (TextMeasurement)measureAttributedString:(const AttributedString &)attributedS
+                              layoutContext:(TextLayoutContext)layoutContext
+                          layoutConstraints:(LayoutConstraints)layoutConstraints
+ {
+-  return [self measureNSAttributedString:[self _nsAttributedStringFromAttributedString:attributedString]
+-                     paragraphAttributes:paragraphAttributes
+-                           layoutContext:layoutContext
+-                       layoutConstraints:layoutConstraints];
++  NSAttributedString *nsAttributedString = [self _nsAttributedStringFromAttributedString:attributedString];
++  if (nsAttributedString.length == 0) {
++    // See measureNSAttributedString:.
++    return {};
++  }
++
++  CGSize maximumSize = CGSize{layoutConstraints.maximumSize.width, CGFLOAT_MAX};
++  NSTextStorage *textStorage = [self _textStorageAndLayoutManagerWithAttributesString:nsAttributedString
++                                                                  paragraphAttributes:paragraphAttributes
++                                                                                 size:maximumSize];
++  TextMeasurement measurement = [self _measureTextStorage:textStorage
++                                      paragraphAttributes:paragraphAttributes
++                                            layoutContext:layoutContext];
++
++  // [Bluesky] Font scaling depends on the final frame size, so those layouts
++  // can't be reused.
++  if (!paragraphAttributes.adjustsFontSizeToFit && isfinite(maximumSize.width)) {
++    _measuredLayouts.add(
++        RCTTextLayoutKey{.attributedString = attributedString, .paragraphAttributes = paragraphAttributes},
++        RCTTextLayout{.textStorage = textStorage, .size = CGSize{maximumSize.width, measurement.size.height}});
++  }
++
++  return measurement;
++}
++
++- (void)prepareAttributedStringForDrawing:(const AttributedString &)attributedString
++                      paragraphAttributes:(ParagraphAttributes)paragraphAttributes
++                                     size:(CGSize)size
++{
++  if (size.width <= 0 || size.height <= 0) {
++    return;
++  }
++
++  RCTTextLayoutKey key{.attributedString = attributedString, .paragraphAttributes = paragraphAttributes};
++
++  /*
++   * Measuring lays text out at the full available width with unlimited
++   * height. That gives the same result as a layout at `size` when the width
++   * is the same and the frame is tall enough for every measured line.
++   */
++  NSTextStorage *textStorage = paragraphAttributes.adjustsFontSizeToFit
++      ? nil
++      : _measuredLayouts.take(key, [&](CGSize measured) {
++          return fabs(measured.width - size.width) <= kRCTMeasuredTextLayoutTolerance &&
++              size.height >= measured.height - kRCTMeasuredTextLayoutTolerance;
++        });
++
++  if (textStorage == nil) {
++    NSAttributedString *nsAttributedString = [self _nsAttributedStringFromAttributedString:attributedString];
++    if (nsAttributedString.length == 0) {
++      return;
++    }
++    // Exactly what drawAttributedString: would make for this size.
++    textStorage = [self _textStorageAndLayoutManagerWithAttributesString:nsAttributedString
++                                                     paragraphAttributes:paragraphAttributes
++                                                                    size:size];
++    NSLayoutManager *layoutManager = textStorage.layoutManagers.firstObject;
++    [layoutManager ensureLayoutForTextContainer:layoutManager.textContainers.firstObject];
++  }
++
++  _preparedLayouts.add(key, RCTTextLayout{.textStorage = textStorage, .size = size});
+ }
+ 
+ - (CGRect)drawingFrameForAttributedString:(const AttributedString &)attributedString
+@@ -133,10 +327,20 @@ - (void)drawAttributedString:(const AttributedString &)attributedString
+                        frame:(CGRect)frame
+            drawHighlightPath:(void (^_Nullable)(UIBezierPath *highlightPath))block
+ {
+-  NSTextStorage *textStorage = [self
+-      _textStorageAndLayoutManagerWithAttributesString:[self _nsAttributedStringFromAttributedString:attributedString]
+-                                   paragraphAttributes:paragraphAttributes
+-                                                  size:frame.size];
++  // [Bluesky] Use the layout prepared off the main thread for this size, if
++  // any. Otherwise lay the text out here, as React Native does by default.
++  NSTextStorage *textStorage = _preparedLayouts.take(
++      RCTTextLayoutKey{.attributedString = attributedString, .paragraphAttributes = paragraphAttributes},
++      [&](CGSize prepared) {
++        return fabs(prepared.width - frame.size.width) <= kRCTPreparedTextLayoutTolerance &&
++            fabs(prepared.height - frame.size.height) <= kRCTPreparedTextLayoutTolerance;
++      });
++  if (textStorage == nil) {
++    textStorage = [self
++        _textStorageAndLayoutManagerWithAttributesString:[self _nsAttributedStringFromAttributedString:attributedString]
++                                     paragraphAttributes:paragraphAttributes
++                                                    size:frame.size];
++  }
+   NSLayoutManager *layoutManager = textStorage.layoutManagers.firstObject;
+   NSTextContainer *textContainer = layoutManager.textContainers.firstObject;
+ 
+@@ -344,13 +548,18 @@ - (void)processTruncatedAttributedText:(NSTextStorage *)textStorage
+                                            [layoutManager characterRangeForGlyphRange:truncatedRange
+                                                                      actualGlyphRange:nil];
+                                        if (characterRange.location > 0 && characterRange.length > 0) {
+-                                         // Remove color attributes for truncated range
++                                         // Give the truncated range the colors of the text before it. Editing the
++                                         // text storage throws its layout away, so skip colors that already match.
+                                          for (NSAttributedStringKey key in
+                                               @[ NSForegroundColorAttributeName, NSBackgroundColorAttributeName ]) {
+-                                           [textStorage removeAttribute:key range:characterRange];
+                                            id attribute = [textStorage attribute:key
+                                                                          atIndex:characterRange.location - 1
+                                                                   effectiveRange:nil];
++                                           if (RCTAttributedStringHasAttributeThroughoutRange(
++                                                   textStorage, key, attribute, characterRange)) {
++                                             continue;
++                                           }
++                                           [textStorage removeAttribute:key range:characterRange];
+                                            if (attribute != nullptr) {
+                                              [textStorage addAttribute:key value:attribute range:characterRange];
+                                            }
+@@ -642,15 +851,16 @@ - (TextMeasurement)_measureTextStorage:(NSTextStorage *)textStorage
+                   CGSize attachmentSize = attachment.bounds.size;
+                   CGRect glyphRect = [layoutManager boundingRectForGlyphRange:range inTextContainer:textContainer];
+ 
+-                  CGRect frame;
+-                  UIFont *font = [[textStorage attributedSubstringFromRange:range] attribute:NSFontAttributeName
+-                                                                                     atIndex:0
+-                                                                              effectiveRange:nil];
+-                  frame = {
+-                      .origin =
+-                          {glyphRect.origin.x,
+-                           glyphRect.origin.y + glyphRect.size.height - attachmentSize.height + font.descender},
+-                      .size = attachmentSize};
++                  // Sit the attachment on the baseline TextKit laid its line out with. That baseline already
++                  // includes the offset that centers glyphs within a custom `lineHeight`, which the line
++                  // bottom plus the font's descender does not.
++                  NSUInteger glyphIndex = attachmentGlyphRange.location;
++                  CGRect lineFragmentRect = [layoutManager lineFragmentRectForGlyphAtIndex:glyphIndex
++                                                                            effectiveRange:NULL];
++                  CGFloat baseline = lineFragmentRect.origin.y + [layoutManager locationForGlyphAtIndex:glyphIndex].y;
++
++                  CGRect frame = {
++                      .origin = {glyphRect.origin.x, baseline - attachmentSize.height}, .size = attachmentSize};
+ 
+                   auto rect = facebook::react::Rect{
+                       .origin = facebook::react::Point{.x = frame.origin.x, .y = frame.origin.y},
+diff --git a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.h b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.h
+index c97994b6068b28081a46b7fa9902e1d59ea378fd..b367da17aeb75fd9ab47b0bdf0e242ca968234f5 100644
+--- a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.h
++++ b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.h
+@@ -63,6 +63,16 @@ class TextLayoutManager {
+    */
+   std::shared_ptr<void> getNativeTextLayoutManager() const;
+ 
++  /*
++   * [Bluesky] Lays out `attributedString` ahead of time for a text view whose
++   * content frame has `size`, so its first draw on the main thread can reuse
++   * it.
++   */
++  void prepareForDrawing(
++      const AttributedString &attributedString,
++      const ParagraphAttributes &paragraphAttributes,
++      const Size &size) const;
++
+  protected:
+   std::shared_ptr<const ContextContainer> contextContainer_;
+   std::shared_ptr<void> nativeTextLayoutManager_;
+diff --git a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm
+index 0f2fbe82b8f52eb14cf5f6050bec910ad7b022c8..30a4b591f827bba37727bcc2c582ee79bdfd07b2 100644
+--- a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm
++++ b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm
+@@ -117,6 +117,17 @@
+   return measurement;
+ }
+ 
++void TextLayoutManager::prepareForDrawing(
++    const AttributedString &attributedString,
++    const ParagraphAttributes &paragraphAttributes,
++    const Size &size) const
++{
++  RCTTextLayoutManager *textLayoutManager = (RCTTextLayoutManager *)unwrapManagedObject(nativeTextLayoutManager_);
++  [textLayoutManager prepareAttributedStringForDrawing:attributedString
++                                   paragraphAttributes:paragraphAttributes
++                                                  size:CGSizeMake(size.width, size.height)];
++}
++
+ LinesMeasurements TextLayoutManager::measureLines(
+     const AttributedStringBox &attributedStringBox,
+     const ParagraphAttributes &paragraphAttributes,

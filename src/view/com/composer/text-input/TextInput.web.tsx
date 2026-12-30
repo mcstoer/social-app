@@ -16,7 +16,10 @@ import Hardbreak from '@tiptap/extension-hard-break'
 import History from '@tiptap/extension-history'
 import {Mention} from '@tiptap/extension-mention'
 import {Paragraph} from '@tiptap/extension-paragraph'
-import {Placeholder} from '@tiptap/extension-placeholder'
+import {
+  Placeholder,
+  type PlaceholderOptions,
+} from '@tiptap/extension-placeholder'
 import {Text as TiptapText} from '@tiptap/extension-text'
 import {
   DOMParser as ProseMirrorDOMParser,
@@ -42,6 +45,7 @@ import {Portal} from '#/components/Portal'
 import {Text} from '#/components/Typography'
 import {app} from '#/lexicons'
 import * as bsky from '#/types/bsky'
+import {textInputTypography, WEB_TEXT_INPUT_PADDING} from './layout'
 import {type TextInputProps} from './TextInput.types'
 import {type AutocompleteRef, createSuggestion} from './web/Autocomplete'
 import {LinkDecorator} from './web/LinkDecorator'
@@ -299,6 +303,23 @@ export function TextInput({
     [modeClass],
   )
 
+  /*
+   * The editor is only created once, so update the placeholder in place when
+   * it changes (e.g. a poll is attached). Decorations recompute on the next
+   * transaction, so dispatch an empty one.
+   */
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const ext = editor.extensionManager.extensions.find(
+      e => e.name === Placeholder.name,
+    )
+    if (!ext) return
+    const options = ext.options as PlaceholderOptions
+    if (options.placeholder === placeholder) return
+    options.placeholder = placeholder ?? ''
+    editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false))
+  }, [editor, placeholder])
+
   const onEmojiInserted = useCallback(
     (emoji: Emoji) => {
       editor?.chain().focus().insertContent(emoji.native).run()
@@ -317,7 +338,7 @@ export function TextInput({
 
   useImperativeHandle(ref, () => ({
     focus: () => {
-      editor?.chain().focus()
+      editor?.commands.focus()
     },
     blur: () => {
       editor?.chain().blur()
@@ -330,14 +351,11 @@ export function TextInput({
   }))
 
   const inputStyle = useMemo(() => {
-    const style = normalizeTextStyles(
-      [a.text_lg, a.leading_snug, t.atoms.text],
-      {
-        fontScale: fonts.scaleMultiplier,
-        fontFamily: fonts.family,
-        flags: {},
-      },
-    )
+    const style = normalizeTextStyles([textInputTypography, t.atoms.text], {
+      fontScale: fonts.scaleMultiplier,
+      fontFamily: fonts.family,
+      flags: {},
+    })
     /*
      * TipTap component isn't a RN View and while it seems to convert
      * `fontSize` to `px`, it doesn't convert `lineHeight`.
@@ -477,7 +495,7 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     alignSelf: 'flex-start',
-    padding: 5,
+    padding: WEB_TEXT_INPUT_PADDING,
     marginLeft: 8,
     marginBottom: 10,
   },
@@ -489,7 +507,6 @@ const styles = StyleSheet.create({
     pointerEvents: 'none',
     alignItems: 'center',
     justifyContent: 'center',
-    // @ts-expect-error web only -prf
     position: 'fixed',
     padding: 16,
     top: 0,

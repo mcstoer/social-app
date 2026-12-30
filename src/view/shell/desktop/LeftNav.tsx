@@ -378,7 +378,6 @@ function SwitchMenuItems({
         <Menu.Item
           label={l`Go to profile`}
           onPress={onProfilePress}
-          // @ts-expect-error href is web-only -prf
           href={profileLink}>
           <Menu.ItemIcon icon={UserCircleIcon} />
           <Menu.ItemText>
@@ -868,7 +867,11 @@ export function DesktopLeftNav({
       ]}>
       {IS_NATIVE ? (
         <ScrollView
-          style={[a.flex_1, a.w_full]}
+          /*
+           * Only as tall as its content, so drags in the empty space below
+           * fall through the box-none wrapper to the feed underneath.
+           */
+          style={[a.flex_grow_0, a.flex_shrink, a.w_full]}
           contentContainerStyle={[
             a.p_lg,
             {
@@ -876,7 +879,9 @@ export function DesktopLeftNav({
               paddingBottom: insets.bottom + tokens.space.lg,
             },
           ]}
-          showsVerticalScrollIndicator={false}>
+          showsVerticalScrollIndicator={false}
+          // Bouncing would clip the content at the shortened bounds
+          alwaysBounceVertical={false}>
           {content}
         </ScrollView>
       ) : (
