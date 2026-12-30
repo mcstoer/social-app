@@ -198,7 +198,11 @@ export const LoginForm = ({
       }
 
       const steps: PostLoginStep[] = []
-      if (saveLoginWithVerusId) {
+      /*
+       * A VerusID login already used the saved credentials. The flag can still
+       * be on from an earlier failed attempt.
+       */
+      if (saveLoginWithVerusId && !isVerusIdLogin) {
         steps.push({type: 'update-verusid-credentials', password})
         if (openRemoveVerusIdLinkDialog) {
           steps.push({type: 'remove-verusid-account-link'})
@@ -568,7 +572,6 @@ export const LoginForm = ({
     }
 
     verusIdLoginFailed.current = true
-    setSaveLoginWithVerusId(true)
     setIsVerusIdLogin(false)
     setIsProcessing(false)
     onAttemptFailed()
