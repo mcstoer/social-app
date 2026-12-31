@@ -199,15 +199,15 @@ export const LoginForm = ({
 
       const steps: PostLoginStep[] = []
       /*
-       * A VerusID login already used the saved credentials. The flag can still
-       * be on from an earlier failed attempt.
+       * Both checkboxes are only shown on the manual form, but can still be on
+       * after switching to a VerusID login.
        */
       if (saveLoginWithVerusId && !isVerusIdLogin) {
         steps.push({type: 'update-verusid-credentials', password})
         if (openRemoveVerusIdLinkDialog) {
           steps.push({type: 'remove-verusid-account-link'})
         }
-      } else if (openRemoveVerusIdLinkDialog) {
+      } else if (openRemoveVerusIdLinkDialog && !isVerusIdLogin) {
         // Skip the linked VerusID check, since the user is removing the link.
         steps.push({type: 'remove-verusid-account-link'})
       } else if (vskySession) {

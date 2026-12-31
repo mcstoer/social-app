@@ -64,19 +64,13 @@ jest.mock('#/state/queries/verus/useVerusGetIdentityQuery', () => ({
 jest.mock('#/state/queries/verus/useVerusIdRequestQuery', () => {
   const React = require('react') as typeof import('react')
   return {
-    useVerusIdRequestQuery: ({
-      request,
-      enabled,
-    }: {
-      request: object | null
-      enabled: boolean
-    }) => {
+    useVerusIdRequestQuery: ({request}: {request: object | null}) => {
       const [response, setResponse] = React.useState<{request: object | null}>()
       React.useEffect(() => {
         mockSendWalletResponse = () => setResponse({request})
       }, [request])
       return {
-        data: enabled && response?.request === request ? response : undefined,
+        data: response?.request === request ? response : undefined,
         error: null,
       }
     },
@@ -155,10 +149,27 @@ jest.mock('#/components/forms/TextField', () => {
     ),
   }
 })
-jest.mock('#/components/forms/Toggle', () => ({
-  Item: () => null,
-  Platform: () => null,
-}))
+jest.mock('#/components/forms/Toggle', () => {
+  const {Pressable} = require('react-native') as typeof import('react-native')
+  return {
+    Item: ({
+      name,
+      value,
+      onChange,
+    }: {
+      name: string
+      value: boolean
+      onChange: (value: boolean) => void
+    }) => (
+      <Pressable
+        accessibilityRole="checkbox"
+        testID={name}
+        onPress={() => onChange(!value)}
+      />
+    ),
+    Platform: () => null,
+  }
+})
 jest.mock('#/components/icons/At', () => ({}))
 jest.mock('#/components/icons/Chevron', () => ({
   TinyChevronBottom_Stroke2_Corner0_Rounded: () => null,
@@ -237,6 +248,12 @@ async function failVerusIdLogin() {
   expect(mockLogin).not.toHaveBeenCalled()
 }
 
+function switchLoginMethod() {
+  return settle(() =>
+    fireEvent.press(screen.getByTestId('loginMethodSwitchButton')),
+  )
+}
+
 function getStepTypes() {
   expect(mockStartPostLoginSteps).toHaveBeenCalledTimes(1)
   return mockStartPostLoginSteps.mock.calls[0][0].map(step => step.type)
@@ -253,9 +270,7 @@ describe('LoginForm post-login steps', () => {
   it('does not offer to update the credentials when a VerusID login succeeds after a failed one', async () => {
     await failVerusIdLogin()
 
-    await settle(() =>
-      fireEvent.press(screen.getByTestId('loginMethodSwitchButton')),
-    )
+    await switchLoginMethod()
     await respondFromWallet({
       credentials: {username: 'alice.bsky.social', password: 'saved-password'},
     })
@@ -291,5 +306,19 @@ describe('LoginForm post-login steps', () => {
       type: 'update-verusid-credentials',
       password: 'typed-password',
     })
+  })
+
+  it('does not offer to remove the link when the box was ticked before switching to a VerusID login', async () => {
+    await switchLoginMethod()
+    fireEvent.press(screen.getByTestId('removeLinkedVerusID'))
+    await switchLoginMethod()
+    await respondFromWallet({
+      credentials: {username: 'alice.bsky.social', password: 'saved-password'},
+    })
+
+    expect(getStepTypes()).toEqual([
+      'check-verusid-account-link',
+      'save-encryption-keys',
+    ])
   })
 })
